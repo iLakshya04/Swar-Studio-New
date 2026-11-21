@@ -1,0 +1,1 @@
+{"name":"swara-studio-mcp","main":"index.ts","compatibility_date":"2026-11-01","compatibility_flags":["nodejs_compat"],"workers_dev":true,"kv_namespaces":[{"binding":"AUDIO_KV","id":"84dbf4a6c97e486db49e090420a96665"}]}
