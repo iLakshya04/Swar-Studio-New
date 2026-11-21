@@ -154,7 +154,12 @@ export function ConnectionStatusBadge({
                 {health.serverReachable && health.providers.gemini ? (
                   <>
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                    <span className="text-emerald-700 dark:text-emerald-300">Ready</span>
+                    <span className="text-emerald-700 dark:text-emerald-300">
+                      Ready
+                      {typeof health.providers.geminiKeyCount === 'number' && health.providers.geminiKeyCount > 0
+                        ? ` (${health.providers.geminiKeyCount} ${health.providers.geminiKeyCount === 1 ? 'key' : 'keys'})`
+                        : ''}
+                    </span>
                   </>
                 ) : (
                   <>

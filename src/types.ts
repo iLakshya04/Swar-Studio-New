@@ -102,19 +102,47 @@ export interface SpeechSegmentMeta {
   endMs: number;
 }
 
+export type MultiSpeechOutputMode = 'both' | 'single_wav' | 'multi_named_wavs';
+
+export type TakeStatus = 'complete' | 'failed' | 'needs_review';
+
+export interface CharacterVoiceProfile {
+  id: string;
+  characterName: string;
+  voiceId: string;
+  baseVoice: PrebuiltVoiceName;
+  preferredProvider?: 'auto' | 'gemini' | 'keyless' | 'openai' | 'elevenlabs';
+  modelVersion?: string;
+  pitchRegister: PitchRegister;
+  speed: number;
+  defaultStyle: string;
+  seed?: number;
+  pronunciationIds?: string[];
+}
+
 export interface DialogueLine {
   id: string;
-  speakerKey: string; // 'A' | 'B' | 'C' | 'D' | 'E' | 'F'
+  type?: 'dialogue' | 'pause' | 'action';
+  takeId?: string;
+  speakerKey: string; // Character key e.g. 'naina', 'arjun', 'khanna', 'A', 'B'
   text: string;
   emotion?: string;
+  direction?: string;
+  pauseSeconds?: number;
+  actionText?: string;
 }
 
 export interface SpeakerConfig {
   id?: string;
+  voiceProfileId?: string;
   name: string;
   voiceId: string;
   baseVoice: PrebuiltVoiceName;
   style: string;
+  pitchRegister?: PitchRegister;
+  speed?: number;
+  seed?: number;
+  preferredProvider?: CharacterVoiceProfile['preferredProvider'];
 }
 
 export interface AudioExportConfig {
@@ -152,13 +180,96 @@ export interface GenerateRequestPayload extends AudioExportConfig {
     [key: string]: SpeakerConfig;
   };
   speakerList?: SpeakerConfig[];
+  voiceProfiles?: CharacterVoiceProfile[];
   separateStems?: boolean;
   dialogueLines?: DialogueLine[];
+  formattedScript?: string;
+  outputMode?: MultiSpeechOutputMode;
+  sceneId?: string;
+  strictVoiceConsistency?: boolean;
   segmentMode?: boolean;
   projectId?: string;
   returnWordTimings?: boolean;
   returnWaveformPeaks?: boolean;
   includeWordLevelSrt?: boolean;
+}
+
+export interface TakeVersionEntry {
+  version: number;
+  clipId: string;
+  audioUrl: string;
+  downloadUrl: string;
+  durationMs: number;
+  modelUsed: string;
+  text: string;
+  direction?: string;
+  createdAt: string;
+}
+
+export interface SynthesizedTakeRecord {
+  index: number;
+  takeId: string;
+  takeVersion: number;
+  previousVersions?: TakeVersionEntry[];
+  fileName: string;
+  sceneId: string;
+  speakerKey: string;
+  speakerName: string;
+  voiceProfileId: string;
+  voiceId: string;
+  modelUsed: string;
+  direction?: string;
+  text: string;
+  clipId: string;
+  audioUrl: string;
+  downloadUrl: string;
+  durationMs: number;
+  timelineStartMs: number;
+  timingSource: TimingSource;
+  timingConfidence: number;
+  wordTimings: WordTiming[];
+  status: TakeStatus;
+  consistencyWarning?: string;
+  error?: string;
+}
+
+export interface SceneTimelineEntry {
+  type: 'dialogue' | 'pause' | 'action';
+  sceneId: string;
+  takeId?: string;
+  takeVersion?: number;
+  speaker?: string;
+  voiceProfileId?: string;
+  audioUrl?: string;
+  startMs: number;
+  durationMs: number;
+  startMode?: 'absolute' | 'after_previous';
+  actionText?: string;
+  wordTimings?: WordTiming[];
+  status?: TakeStatus;
+}
+
+export interface SceneTimelineManifest {
+  projectId?: string;
+  sceneId: string;
+  mood?: string;
+  ambience?: string;
+  totalSceneDurationMs: number;
+  totalDialogueDurationMs: number;
+  timeline: SceneTimelineEntry[];
+}
+
+export interface DialoguePacingReport {
+  totalTurns: number;
+  uniqueSpeakers: number;
+  estimatedDurationSec: number;
+  speakerChangesPerMinute: number;
+  averageTurnDurationSec: number;
+  shortTurnCount: number;
+  extendedMonologueCount: number;
+  pauseCount: number;
+  actionCount: number;
+  advisories: string[];
 }
 
 export interface GenerateResponsePayload {
@@ -191,6 +302,24 @@ export interface GenerateResponsePayload {
   isLocalWebSpeech?: boolean;
   localSpeechScript?: string;
   fallbackReason?: string;
+  projectId?: string;
+  sceneId?: string;
+  outputMode?: MultiSpeechOutputMode;
+  dialogueMaster?: {
+    clipId: string;
+    audioUrl: string;
+    downloadUrl: string;
+    durationMs: number;
+  };
+  sceneMaster?: {
+    clipId: string;
+    audioUrl: string;
+    downloadUrl: string;
+    durationMs: number;
+  };
+  takes?: SynthesizedTakeRecord[];
+  timelineManifest?: SceneTimelineManifest;
+  pacingReport?: DialoguePacingReport;
 }
 
 export interface CloneAcousticProfile {
@@ -233,6 +362,7 @@ export interface ProviderHealthSnapshot {
   webSpeechSupported: boolean;
   providers: {
     gemini: boolean;
+    geminiKeyCount?: number;
     openai: boolean;
     elevenlabs: boolean;
     keyless: boolean;

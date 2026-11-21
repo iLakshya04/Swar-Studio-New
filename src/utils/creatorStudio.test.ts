@@ -23,6 +23,7 @@ import {
   parseWavBuffer,
   processWavAudio,
   resampleMonoPcm,
+  stitchSceneTimelineWav,
   stitchWavBuffers,
   timeStretchMonoPcm,
   trimSilenceMono,
@@ -31,7 +32,21 @@ import {
   selectTtsModel,
   splitLongScriptIntoChunkPlans,
   splitLongScriptIntoChunks,
+  validateGeneratePayload,
 } from './speechLogic';
+import {
+  analyzeDialoguePacing,
+  parseScreenplayScript,
+} from './screenplayParser';
+import {
+  checkFfmpegAvailable,
+  resolveFfmpegBinary,
+} from '../server/ffmpegBinary';
+import {
+  getOrderedGeminiPool,
+  isInvalidApiKeyError,
+  parseGeminiApiKeys,
+} from '../server/geminiKeyPool';
 import {
   InputValidationError,
   QuotaExhaustedError,
@@ -44,6 +59,8 @@ import {
 } from '../server/quotaError';
 import { generate, normalizeWordTimings } from './generateClient';
 import {
+  escapeXmlForSsml,
+  resolveEdgeVoiceProfile,
   resolveKeylessVoiceProfile,
   splitTextForKeylessChunks,
   stripTagsForKeylessTts,
@@ -53,6 +70,7 @@ import {
   extractAcousticProfileFromPcm,
 } from '../server/voiceAnalysis';
 import {
+  buildWebSpeechScript,
   computeWebSpeechPitch,
   stripTagsForWebSpeech,
   synthesizeWithWebSpeech,
@@ -552,12 +570,32 @@ test('keylessTts strips performance tags, splits Hinglish/long scripts cleanly, 
 
   assert.equal(
     selectTtsModel({ mode: 'single', modelTier: 'keyless', text: 'Hello Svara Studio' }),
-    'keyless:neural-tts'
+    'keyless:edge-neural'
   );
   assert.equal(
     selectTtsModel({ mode: 'single', modelTier: 'keyless', text: 'नमस्ते स्वरा स्टूडियो' }),
-    'keyless:google-tts'
+    'keyless:edge-neural'
   );
+
+  const edgeHiMale = resolveEdgeVoiceProfile({
+    voiceId: 'aarav',
+    language: 'hi',
+    text: 'नमस्ते अर्जुन',
+  });
+  const edgeHiFemale = resolveEdgeVoiceProfile({
+    voiceId: 'meera',
+    language: 'hi',
+    text: 'अर्जुन, मुझे पता है',
+  });
+  const edgeEnMale = resolveEdgeVoiceProfile({
+    voiceId: 'arthur',
+    language: 'en',
+    text: 'Welcome back to Svara Studio.',
+  });
+  assert.equal(edgeHiMale.edgeVoice, 'hi-IN-MadhurNeural');
+  assert.equal(edgeHiFemale.edgeVoice, 'hi-IN-SwaraNeural');
+  assert.equal(edgeEnMale.edgeVoice, 'en-GB-RyanNeural');
+  assert.equal(escapeXmlForSsml('A & B <tag> "ok"'), 'A &amp; B &lt;tag&gt; &quot;ok&quot;');
 });
 
 test('Web Speech fallback prepares local tracks, word timings, SRT, and pitch cleanly', async () => {
@@ -638,6 +676,223 @@ test('Voice cloning DSP extracts F0 pitch register and builds persisted Clone pr
   assert.equal(clonePreset.pitchRegister, 'deep');
   assert.ok(clonePreset.cloneAcousticProfile?.pitchHz);
 });
+
+test('parseScreenplayScript parses structured scenes and shorthand Hindi/English multi-take scripts while separating acting notes', () => {
+  const shorthandScript = `
+p1_naina_1 — naina (meera) — trailing off at the end
+
+अर्जुन, मुझे पता है तुम क्या सोच रहे हो। मुझे ख़ुद कल शाम तक नहीं पता था।
+
+p1_arjun_1 — arjun (aarav)
+
+नैना, तुम्हें एक्सप्लेन करने की ज़रूरत नहीं है। कॉन्ग्रैचुलेशन्स।
+
+p1_khanna_ph — khanna (vikram) — MUFFLED phone voice, half-whispered
+
+उसे तारीख़ पता चल गई है।
+`;
+
+  const shParsed = parseScreenplayScript(shorthandScript);
+  assert.equal(shParsed.errors.length, 0);
+  assert.equal(shParsed.dialogueCount, 3);
+  assert.equal(shParsed.speakers.length, 3);
+  assert.deepEqual(
+    shParsed.speakers.map((s) => s.voiceId),
+    ['meera', 'aarav', 'vikram']
+  );
+  assert.equal(shParsed.dialogueLines[0].takeId, 'p1_naina_1');
+  assert.equal(shParsed.dialogueLines[0].direction, 'trailing off at the end');
+  assert.ok(!shParsed.dialogueLines[0].text.includes('trailing off'));
+  assert.equal(shParsed.dialogueLines[2].takeId, 'p1_khanna_ph');
+  assert.ok(shParsed.dialogueLines[2].direction?.includes('MUFFLED'));
+  assert.equal(shParsed.voiceProfiles.length, 3);
+
+  const structuredScript = `
+SCENE: OFFICE_CABIN
+MOOD: TENSE
+AMBIENCE: AC_HUM
+
+TAKE: p1_arjun_01
+CHARACTER: Arjun
+VOICE: aarav
+EMOTION: restrained frustration
+TEXT: सर, मैं प्रमोशन के बारे में बात करने नहीं आया।
+
+PAUSE: 2.0
+ACTION: Arjun looks toward the closed office door.
+
+TAKE: p1_khanna_01
+CHARACTER: Khanna
+VOICE: vikram
+EMOTION: controlled suspicion
+TEXT: तो फिर किस बारे में बात करनी है?
+`;
+
+  const stParsed = parseScreenplayScript(structuredScript);
+  assert.equal(stParsed.errors.length, 0);
+  assert.equal(stParsed.sceneId, 'office_cabin');
+  assert.equal(stParsed.mood, 'TENSE');
+  assert.equal(stParsed.ambience, 'AC_HUM');
+  assert.equal(stParsed.dialogueCount, 2);
+  assert.equal(stParsed.pauseCount, 1);
+  assert.equal(stParsed.actionCount, 1);
+  assert.equal(stParsed.dialogueLines[1].type, 'pause');
+  assert.equal(stParsed.dialogueLines[1].pauseSeconds, 2.0);
+  assert.equal(stParsed.dialogueLines[2].type, 'action');
+  assert.equal(stParsed.dialogueLines[2].actionText, 'Arjun looks toward the closed office door.');
+
+  // Duplicate takeId detection
+  const dupParsed = parseScreenplayScript(`
+p1_dup — arjun (aarav)
+First line
+p1_dup — khanna (vikram)
+Second line
+`);
+  assert.ok(dupParsed.errors.some((e) => e.includes("Duplicate takeId 'p1_dup'")));
+});
+
+test('analyzeDialoguePacing computes advisory metrics without mutating script lines', () => {
+  const rapidLines = Array.from({ length: 8 }, (_, idx) => ({
+    id: `line-${idx}`,
+    type: 'dialogue' as const,
+    takeId: `t_${idx}`,
+    speakerKey: idx % 2 === 0 ? 'arjun' : 'khanna',
+    text: 'Wait what?',
+  }));
+  const snapshot = JSON.stringify(rapidLines);
+  const report = analyzeDialoguePacing(rapidLines);
+
+  assert.equal(JSON.stringify(rapidLines), snapshot);
+  assert.equal(report.totalTurns, 8);
+  assert.equal(report.shortTurnCount, 8);
+  assert.equal(report.pauseCount, 0);
+  assert.ok(report.speakerChangesPerMinute > 16);
+  assert.ok(report.advisories.length >= 2);
+});
+
+test('ffmpegBinary resolves bundled ffmpeg-static executable cleanly', () => {
+  const resolved = resolveFfmpegBinary();
+  const availability = checkFfmpegAvailable();
+  assert.equal(availability.available, true);
+  assert.ok(['ffmpeg-static', 'env', 'system-path'].includes(resolved.source));
+  assert.equal(resolved.source, 'ffmpeg-static');
+});
+
+test('stitchSceneTimelineWav inserts digital silence intervals and shifts downstream offsets accurately', () => {
+  const take1 = makeSineWav(48000, 0.5, 220, 9000);
+  const take2 = makeSineWav(48000, 0.5, 330, 9000);
+  const stitched = stitchSceneTimelineWav(
+    [
+      { type: 'audio', wavBuffer: take1, takeId: 'p1_arjun_1' },
+      { type: 'silence', durationMs: 1500 },
+      { type: 'audio', wavBuffer: take2, takeId: 'p1_khanna_1' },
+    ],
+    48000,
+    1
+  );
+
+  assert.equal(stitched.offsets.length, 3);
+  assert.equal(stitched.offsets[0].type, 'audio');
+  assert.equal(stitched.offsets[1].type, 'silence');
+  assert.ok(stitched.offsets[1].durationMs >= 1490 && stitched.offsets[1].durationMs <= 1510);
+  assert.equal(stitched.offsets[2].type, 'audio');
+  assert.ok(stitched.offsets[2].startMs >= stitched.offsets[0].endMs + 1490);
+  assert.ok(stitched.durationMs >= 2400);
+});
+
+test('validateGeneratePayload, buildWebSpeechScript, and OpenAPI spec support v2.4.0 screenplay endpoints', () => {
+  assert.equal(
+    validateGeneratePayload({
+      mode: 'multi',
+      formattedScript: 'p1_a_1 — arjun (aarav)\nHello there.',
+    }).valid,
+    true
+  );
+  assert.equal(
+    validateGeneratePayload({
+      mode: 'multi',
+      dialogueLines: [
+        { id: '1', type: 'dialogue', speakerKey: 'arjun', text: 'Line one' },
+      ],
+      speakerList: [
+        { id: 'arjun', name: 'Arjun', voiceId: 'aarav', baseVoice: 'Puck', style: 'Calm' },
+      ],
+    }).valid,
+    true
+  );
+
+  const webSpeechSpoken = buildWebSpeechScript({
+    mode: 'multi',
+    text: '',
+    formattedScript: `
+TAKE: t1
+CHARACTER: Arjun
+VOICE: aarav
+TEXT: Check the file date.
+
+PAUSE: 2.0
+ACTION: Arjun closes the laptop.
+
+TAKE: t2
+CHARACTER: Naina
+VOICE: meera
+TEXT: I already checked it.
+`,
+  });
+  assert.ok(webSpeechSpoken.includes('Arjun: Check the file date.'));
+  assert.ok(webSpeechSpoken.includes('Naina: I already checked it.'));
+  assert.ok(!webSpeechSpoken.includes('closes the laptop'));
+
+  const spec = buildOpenApiSpec('https://svara.example.com');
+  const paths = Object.keys(spec.paths);
+  for (const requiredPath of [
+    '/api/screenplay/parse',
+    '/api/tts/takes/regenerate',
+    '/api/scenes/{id}',
+  ]) {
+    assert.ok(paths.includes(requiredPath), `Missing v2.4.0 OpenAPI path ${requiredPath}`);
+  }
+});
+
+test('geminiKeyPool parses multi-key env variables, ignores placeholders, rotates cleanly, and isolates per-key cooldowns', () => {
+  const keys = parseGeminiApiKeys({
+    GEMINI_API_KEY: 'MY_GEMINI_API_KEY',
+    GEMINI_API_KEYS: 'AIzaTestKeyOne1111, AIzaTestKeyTwo2222\nAIzaTestKeyOne1111',
+    GEMINI_API_KEY_2: 'AIzaTestKeyThree333',
+    GEMINI_API_KEY_5: 'AIzaTestKeyFive5555',
+    API_KEY: 'short',
+  });
+  assert.deepEqual(keys, [
+    'AIzaTestKeyOne1111',
+    'AIzaTestKeyTwo2222',
+    'AIzaTestKeyThree333',
+    'AIzaTestKeyFive5555',
+  ]);
+
+  assert.equal(isInvalidApiKeyError({ status: 403, message: 'PERMISSION_DENIED' }), true);
+  assert.equal(isInvalidApiKeyError({ message: 'API_KEY_INVALID' }), true);
+  assert.equal(isInvalidApiKeyError({ status: 429, message: 'RESOURCE_EXHAUSTED' }), false);
+
+  clearModelCooldowns();
+  markModelCooldown('key#0:gemini-3.8-flash-lite-tts', 60);
+  assert.equal(isModelOnCooldown('key#0:gemini-3.8-flash-lite-tts'), true);
+  assert.equal(isModelOnCooldown('key#1:gemini-3.8-flash-lite-tts'), false);
+  clearModelCooldowns();
+
+  const prevKeys = process.env.GEMINI_API_KEYS;
+  try {
+    process.env.GEMINI_API_KEYS = 'AIzaRotKeyAlpha111,AIzaRotKeyBeta222,AIzaRotKeyGamma333';
+    const firstOrder = getOrderedGeminiPool(true).map((e) => e.keyIndex);
+    const secondOrder = getOrderedGeminiPool(true).map((e) => e.keyIndex);
+    assert.equal(firstOrder.length >= 3, true);
+    assert.notEqual(firstOrder[0], secondOrder[0]);
+  } finally {
+    if (prevKeys === undefined) delete process.env.GEMINI_API_KEYS;
+    else process.env.GEMINI_API_KEYS = prevKeys;
+  }
+});
+
+
 
 
 

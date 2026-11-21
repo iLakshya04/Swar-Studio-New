@@ -24,7 +24,11 @@ const CREATOR_TOOLS_SUMMARY = [
   },
   {
     name: 'localize_narration & generate_dialogue',
-    summary: 'Duration-matched EN -> Hindi/Hinglish dubs + 2–6 speaker dialogues with optional speaker stems',
+    summary: 'Duration-matched EN -> Hindi/Hinglish dubs + 2–12 speaker scene-aware screenplays, PAUSE intervals, named WAV takes & Dialogue/Scene masters',
+  },
+  {
+    name: 'parse_screenplay & regenerate_take',
+    summary: 'Parse structured/shorthand scripts with advisory pacing metrics + nondestructively re-take any single takeId while rebuilding masters',
   },
   {
     name: 'transcribe_audio, dub_audio, match_duration, analyze_voice, replace_segment',
@@ -134,10 +138,10 @@ export function McpConnectPanel({ serverAppUrl }: McpConnectPanelProps) {
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
             <h2 className="text-base font-semibold text-[#0F172A] dark:text-slate-100">
-              Remote Creator Speech MCP &amp; ChatGPT Plugin Endpoints (v2.3.0)
+              Remote Creator Speech MCP &amp; ChatGPT Plugin Endpoints (v2.4.0)
             </h2>
             <p className="text-sm text-slate-500 dark:text-slate-400">
-              All 28 studio tools (48 kHz WAVs, forced-aligned startMs/endMs wordTimings, word-level .SRT &amp; Rainbow Reels .ASS captions, localization, and audio editing) exposed over MCP and OpenAPI / ChatGPT Plugin.
+              All 30 studio tools (48 kHz WAVs, multi-speech screenplay takes, Dialogue &amp; Scene masters, forced-aligned startMs/endMs wordTimings, word-level .SRT &amp; Rainbow Reels .ASS captions, localization, and audio editing) exposed over MCP and OpenAPI / ChatGPT Plugin.
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -364,7 +368,7 @@ Auth: None`}
               Live MCP Endpoint Verification
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Send live JSON-RPC 2.0 requests to <code className="font-mono">/mcp</code> to verify all 28 tools (including <code className="font-mono">get_clip</code>), workflow instructions, and pronunciation dictionary.
+              Send live JSON-RPC 2.0 requests to <code className="font-mono">/mcp</code> to verify all 30 tools (including <code className="font-mono">parse_screenplay</code>, <code className="font-mono">regenerate_take</code>, and <code className="font-mono">get_clip</code>), workflow instructions, and pronunciation dictionary.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">

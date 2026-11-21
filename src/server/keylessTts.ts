@@ -1,14 +1,38 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import { VOICE_PRESETS } from '../data/voices';
 import type { LanguageMode, PitchRegister, PrebuiltVoiceName } from '../types';
 import { clampSpeed } from '../utils/speechLogic';
+import { createAsyncConcurrencyLimiter, runFfmpegCommand } from './ffmpegBinary';
 import { stitchWavBuffers } from './wavAudio';
 
-const execFileAsync = promisify(execFile);
+const keylessNetLimiter = createAsyncConcurrencyLimiter(2);
+
+async function fetchWithTransientRetry(
+  url: string,
+  init: RequestInit,
+  attempts = 2
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      const res = await fetch(url, init);
+      if ((res.status === 429 || res.status >= 500) && i < attempts - 1) {
+        await new Promise((r) => setTimeout(r, 350 * (i + 1)));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (i < attempts - 1) {
+        await new Promise((r) => setTimeout(r, 350 * (i + 1)));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Keyless TTS network request failed.');
+}
 
 const DEVANAGARI_CHAR = /[\u0900-\u097F]/;
 const DEVANAGARI_GLOBAL = /[\u0900-\u097F]/g;
@@ -211,6 +235,90 @@ export function resolveKeylessVoiceProfile(params: {
   };
 }
 
+export interface EdgeNeuralVoiceProfile {
+  edgeVoice: string;
+  locale: string;
+  pitchPercent: number;
+  ratePercent: number;
+}
+
+const PERSONA_EDGE_MAP: Record<
+  string,
+  { enVoice: string; hiVoice: string; pitchPercent?: number; ratePercent?: number }
+> = {
+  ethan: { enVoice: 'en-US-ChristopherNeural', hiVoice: 'hi-IN-MadhurNeural', pitchPercent: -2 },
+  marcus: { enVoice: 'en-US-EricNeural', hiVoice: 'hi-IN-MadhurNeural', pitchPercent: -6 },
+  julian: { enVoice: 'en-US-RogerNeural', hiVoice: 'hi-IN-MadhurNeural', pitchPercent: -4 },
+  devon: { enVoice: 'en-US-GuyNeural', hiVoice: 'hi-IN-MadhurNeural', pitchPercent: 0, ratePercent: 5 },
+  noah: { enVoice: 'en-US-SteffanNeural', hiVoice: 'hi-IN-MadhurNeural', pitchPercent: 2, ratePercent: 4 },
+  arthur: { enVoice: 'en-GB-RyanNeural', hiVoice: 'hi-IN-MadhurNeural', pitchPercent: -3 },
+  clara: { enVoice: 'en-GB-SoniaNeural', hiVoice: 'hi-IN-SwaraNeural', pitchPercent: 0 },
+  elena: { enVoice: 'en-US-AriaNeural', hiVoice: 'hi-IN-SwaraNeural', pitchPercent: -1 },
+  maya: { enVoice: 'en-US-JennyNeural', hiVoice: 'hi-IN-SwaraNeural', pitchPercent: 2 },
+  riya: { enVoice: 'en-IN-NeerjaExpressiveNeural', hiVoice: 'hi-IN-SwaraNeural', pitchPercent: 4 },
+  ananya: { enVoice: 'en-IN-NeerjaNeural', hiVoice: 'hi-IN-SwaraNeural', pitchPercent: 1 },
+  meera: { enVoice: 'en-IN-NeerjaNeural', hiVoice: 'hi-IN-SwaraNeural', pitchPercent: -4 },
+  aarav: { enVoice: 'en-IN-PrabhatNeural', hiVoice: 'hi-IN-MadhurNeural', pitchPercent: 0 },
+  vikram: { enVoice: 'en-IN-PrabhatNeural', hiVoice: 'hi-IN-MadhurNeural', pitchPercent: 4, ratePercent: 4 },
+  kabir: { enVoice: 'en-IN-PrabhatNeural', hiVoice: 'hi-IN-MadhurNeural', pitchPercent: -4 },
+  rohan: { enVoice: 'en-IN-PrabhatNeural', hiVoice: 'hi-IN-MadhurNeural', pitchPercent: -8 },
+};
+
+export function resolveEdgeVoiceProfile(params: {
+  voiceId?: string;
+  voiceName?: PrebuiltVoiceName;
+  language?: LanguageMode;
+  pitchRegister?: PitchRegister;
+  text?: string;
+}): EdgeNeuralVoiceProfile {
+  const preset =
+    VOICE_PRESETS.find((v) => v.id === params.voiceId) ??
+    VOICE_PRESETS.find((v) => v.baseVoice === params.voiceName);
+
+  const hasDevanagari = Boolean(params.text && DEVANAGARI_CHAR.test(params.text));
+  const useHindiVoice = params.language === 'hi' || hasDevanagari;
+
+  const mapped = preset ? PERSONA_EDGE_MAP[preset.id] : undefined;
+  let edgeVoice: string;
+  if (mapped) {
+    edgeVoice = useHindiVoice ? mapped.hiVoice : mapped.enVoice;
+  } else {
+    const isFemale =
+      preset?.gender === 'Female' ||
+      params.voiceName === 'Kore' ||
+      params.voiceName === 'Zephyr';
+    if (useHindiVoice) {
+      edgeVoice = isFemale ? 'hi-IN-SwaraNeural' : 'hi-IN-MadhurNeural';
+    } else if (params.language === 'bilingual') {
+      edgeVoice = isFemale ? 'en-IN-NeerjaNeural' : 'en-IN-PrabhatNeural';
+    } else {
+      edgeVoice = isFemale ? 'en-US-JennyNeural' : 'en-US-ChristopherNeural';
+    }
+  }
+
+  let pitchPercent = mapped?.pitchPercent ?? 0;
+  if (params.pitchRegister === 'deep') pitchPercent -= 6;
+  else if (params.pitchRegister === 'bright') pitchPercent += 6;
+  pitchPercent = Math.max(-18, Math.min(18, pitchPercent));
+
+  const localeMatch = edgeVoice.match(/^[a-z]{2,3}-[A-Z]{2}/);
+  return {
+    edgeVoice,
+    locale: localeMatch ? localeMatch[0] : 'en-US',
+    pitchPercent,
+    ratePercent: mapped?.ratePercent ?? 0,
+  };
+}
+
+export function escapeXmlForSsml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
 async function decodeMp3ToMonoWav(
   mp3Buffer: Buffer,
   options: { pitchFactor?: number; speed?: number } = {}
@@ -240,11 +348,107 @@ async function decodeMp3ToMonoWav(
     }
     args.push('-ar', '24000', '-ac', '1', '-f', 'wav', outPath);
 
-    await execFileAsync('ffmpeg', args, { timeout: 20000 });
+    await runFfmpegCommand(args, 20000);
     return await fs.readFile(outPath);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+export async function synthesizeKeylessEdgeNeuralTts(params: {
+  text: string;
+  voiceId?: string;
+  voiceName?: PrebuiltVoiceName;
+  language?: LanguageMode;
+  pitchRegister?: PitchRegister;
+  speed?: number;
+}): Promise<Buffer> {
+  const cleaned = stripTagsForKeylessTts(params.text);
+  if (!cleaned) {
+    throw new Error('No speakable text after stripping tags.');
+  }
+
+  const profile = resolveEdgeVoiceProfile({
+    voiceId: params.voiceId,
+    voiceName: params.voiceName,
+    language: params.language,
+    pitchRegister: params.pitchRegister,
+    text: cleaned,
+  });
+
+  // Chunk modestly for reliable fast streaming while keeping natural phrasing
+  const chunks =
+    cleaned.length <= 650
+      ? [cleaned]
+      : splitTextForKeylessChunks(cleaned, params.language || 'bilingual', 600).map((c) => c.text);
+
+  const speedVal = clampSpeed(params.speed ?? 1.0);
+  const totalRatePct = Math.max(
+    -35,
+    Math.min(45, Math.round((speedVal - 1) * 100) + profile.ratePercent)
+  );
+  const rateAttr = `${totalRatePct >= 0 ? '+' : ''}${totalRatePct}%`;
+  const pitchAttr = `${profile.pitchPercent >= 0 ? '+' : ''}${profile.pitchPercent}%`;
+
+  const chunkWavs: Buffer[] = [];
+
+  for (const chunkText of chunks) {
+    const mp3Buffer = await keylessNetLimiter(async () => {
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const tts = new MsEdgeTTS({
+          connectionTimeoutMs: 10000,
+          synthesisTimeoutMs: 25000,
+        });
+        try {
+          await tts.setMetadata(
+            profile.edgeVoice,
+            OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3,
+            { voiceLocale: profile.locale }
+          );
+          const { audioStream } = tts.toStream(escapeXmlForSsml(chunkText), {
+            rate: rateAttr,
+            pitch: pitchAttr,
+          });
+          const bufs: Buffer[] = [];
+          for await (const part of audioStream) {
+            bufs.push(Buffer.isBuffer(part) ? part : Buffer.from(part));
+          }
+          const combined = Buffer.concat(bufs);
+          if (combined.length < 128) {
+            const err = new Error('Edge Neural TTS returned empty audio stream.') as Error & {
+              status?: number;
+            };
+            err.status = 502;
+            throw err;
+          }
+          return combined;
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 250));
+            continue;
+          }
+        } finally {
+          try {
+            tts.close();
+          } catch {
+            // Ignore socket close error
+          }
+        }
+      }
+      throw lastErr instanceof Error ? lastErr : new Error('Edge Neural TTS failed.');
+    });
+
+    // Edge already applied prosody pitch & rate natively; only decode to 24kHz mono WAV cleanly
+    const wav = await decodeMp3ToMonoWav(mp3Buffer, { pitchFactor: 1.0, speed: 1.0 });
+    chunkWavs.push(wav);
+  }
+
+  if (chunkWavs.length === 1) {
+    return chunkWavs[0];
+  }
+  return stitchWavBuffers(chunkWavs, 85, 24000, 1).wavBuffer;
 }
 
 export async function synthesizeKeylessNeuralTts(params: {
@@ -279,15 +483,17 @@ export async function synthesizeKeylessNeuralTts(params: {
   else if (params.pitchRegister === 'bright') subtlePitch = 1.07;
 
   for (const chunk of chunks) {
-    const res = await fetch('https://tiktok-tts.weilnet.workers.dev/api/generation', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text: chunk.text,
-        voice: profile.tiktokVoice,
-      }),
-      signal: AbortSignal.timeout(12000),
-    });
+    const res = await keylessNetLimiter(() =>
+      fetchWithTransientRetry('https://tiktok-tts.weilnet.workers.dev/api/generation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: chunk.text,
+          voice: profile.tiktokVoice,
+        }),
+        signal: AbortSignal.timeout(12000),
+      })
+    );
 
     if (!res.ok) {
       const err = new Error(`Keyless neural TTS failed (${res.status}).`) as Error & {
@@ -344,14 +550,16 @@ export async function synthesizeKeylessGoogleTts(params: {
       tl
     )}&q=${encodeURIComponent(chunk.text)}`;
 
-    const res = await fetch(url, {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        Referer: 'https://translate.google.com/',
-      },
-      signal: AbortSignal.timeout(12000),
-    });
+    const res = await keylessNetLimiter(() =>
+      fetchWithTransientRetry(url, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Referer: 'https://translate.google.com/',
+        },
+        signal: AbortSignal.timeout(12000),
+      })
+    );
 
     if (!res.ok) {
       const err = new Error(`Keyless Google TTS failed (${res.status}).`) as Error & {

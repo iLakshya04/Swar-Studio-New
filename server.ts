@@ -21,6 +21,7 @@ import {
   getClipAudioBuffer,
   getClipRecord,
   getProject,
+  getSceneRecord,
   getStoreDir,
   listProjects,
   listPronunciations,
@@ -30,12 +31,15 @@ import {
   upsertPronunciation,
   upsertVoicePreset,
 } from './src/server/studioStore';
+import { checkFfmpegAvailable } from './src/server/ffmpegBinary';
+import { getGeminiApiKeys } from './src/server/geminiKeyPool';
 import {
   analyzeVoiceBuffer,
   localizeNarration,
   mapApiError,
   matchAudioDuration,
   regenerateClipSegment,
+  regenerateTake,
   replaceAudioSegmentFromBuffer,
   resolveInputAudioBuffer,
   synthesizeSpeech,
@@ -43,6 +47,7 @@ import {
   translateSpeechScript,
 } from './src/server/ttsService';
 import { createClonedVoicePreset } from './src/server/voiceAnalysis';
+import { parseScreenplayScript } from './src/utils/screenplayParser';
 import { filterVoices } from './src/utils/speechLogic';
 import { generateSubtitles } from './src/utils/subtitleGenerator';
 import type {
@@ -92,15 +97,21 @@ async function startServer() {
 
   app.get('/api/health', (req: Request, res: Response) => {
     const base = resolvePublicBaseUrl(req);
+    const ffmpeg = checkFfmpegAvailable();
+    const geminiKeyCount = getGeminiApiKeys().length;
     res.json({
       ok: true,
       version: SVARA_MCP_VERSION,
       build: SVARA_MCP_BUILD,
-      mcpToolsCount: 28,
+      mcpToolsCount: 30,
       storageDir: getStoreDir(),
-      hasKey: Boolean(process.env.GEMINI_API_KEY),
+      ffmpegAvailable: ffmpeg.available,
+      ffmpegSource: ffmpeg.source,
+      hasKey: geminiKeyCount > 0,
+      geminiKeyCount,
       providers: {
-        gemini: Boolean(process.env.GEMINI_API_KEY),
+        gemini: geminiKeyCount > 0,
+        geminiKeyCount,
         openai: Boolean(process.env.OPENAI_API_KEY?.trim()),
         elevenlabs: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
         keyless: true,
@@ -150,10 +161,19 @@ async function startServer() {
       return;
     }
     const isDownload = req.query.download === '1' || req.query.download === 'true';
+    const requestedName =
+      typeof req.query.filename === 'string' && req.query.filename.trim()
+        ? req.query.filename.trim()
+        : found.record.fileName || '';
+    const safeName = requestedName
+      .replace(/^.*[\\/]/, '')
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+      .replace(/^\.+/, '');
+    const finalFilename = safeName || `svara-${id}.${found.ext}`;
     res.setHeader('Content-Type', found.mimeType || 'audio/wav');
     res.setHeader(
       'Content-Disposition',
-      `${isDownload ? 'attachment' : 'inline'}; filename="svara-${id}.${found.ext}"`
+      `${isDownload ? 'attachment' : 'inline'}; filename="${finalFilename}"`
     );
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.send(found.buffer);
@@ -313,6 +333,46 @@ async function startServer() {
       const mapped = mapApiError(error);
       res.status(mapped.status).json({ error: mapped.message, ...mapped });
     }
+  });
+
+  app.post('/api/screenplay/parse', mcpCorsMiddleware, (req: Request, res: Response) => {
+    const body = (req.body || {}) as { formattedScript?: string };
+    if (!body.formattedScript || !body.formattedScript.trim()) {
+      res.status(400).json({ error: 'formattedScript is required.' });
+      return;
+    }
+    const parsed = parseScreenplayScript(body.formattedScript);
+    res.json(parsed);
+  });
+
+  app.post('/api/tts/takes/regenerate', mcpCorsMiddleware, async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        sceneId?: string;
+        clipId?: string;
+        takeId: string;
+        text?: string;
+        direction?: string;
+        voiceId?: string;
+        speed?: number;
+        rebuildMaster?: boolean;
+      };
+      const result = await regenerateTake(body);
+      res.json(result);
+    } catch (error) {
+      const mapped = mapApiError(error);
+      res.status(mapped.status).json({ error: mapped.message, ...mapped });
+    }
+  });
+
+  app.get('/api/scenes/:id', mcpCorsMiddleware, (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const scene = getSceneRecord(id);
+    if (!scene) {
+      res.status(404).json({ error: `Scene '${id}' not found.` });
+      return;
+    }
+    res.json({ scene });
   });
 
   app.post('/api/script/translate', async (req: Request, res: Response) => {

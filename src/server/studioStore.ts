@@ -4,15 +4,22 @@ import path from 'node:path';
 import type {
   AudioFormat,
   ChannelCount,
+  CharacterVoiceProfile,
+  DialogueLine,
+  LanguageMode,
   MasteringPreset,
+  MultiSpeechOutputMode,
   PhraseTiming,
   PronunciationEntry,
   SampleRateHz,
   SavedVoicePresetConfig,
+  SceneTimelineManifest,
+  SpeakerConfig,
   SpeechEnvelopeInterval,
   SpeechSegmentMeta,
   StudioProject,
   StudioProjectClip,
+  SynthesizedTakeRecord,
   TimingSource,
   WordTiming,
 } from '../types';
@@ -41,6 +48,7 @@ export function getStoreDir(): string {
 
 export interface StoredClipRecord {
   id: string;
+  fileName?: string;
   wavFileName: string;
   encodedFileName?: string;
   format: AudioFormat;
@@ -67,11 +75,35 @@ export interface StoredClipRecord {
   createdAt: string;
 }
 
+export interface SavedSceneRecord {
+  sceneId: string;
+  projectId?: string;
+  mood?: string;
+  ambience?: string;
+  language: LanguageMode;
+  sampleRate: SampleRateHz;
+  channels: ChannelCount;
+  masteringPreset: MasteringPreset;
+  speed: number;
+  outputMode: MultiSpeechOutputMode;
+  strictVoiceConsistency?: boolean;
+  speakers: SpeakerConfig[];
+  voiceProfiles: CharacterVoiceProfile[];
+  dialogueLines: DialogueLine[];
+  takes: SynthesizedTakeRecord[];
+  dialogueMasterClipId?: string;
+  sceneMasterClipId?: string;
+  timelineManifest: SceneTimelineManifest;
+  createdAt: string;
+  updatedAt: string;
+}
+
 interface PersistedState {
   pronunciations: PronunciationEntry[];
   voicePresets: SavedVoicePresetConfig[];
   projects: StudioProject[];
   clips: StoredClipRecord[];
+  scenes: SavedSceneRecord[];
 }
 
 const DEFAULT_PRONUNCIATIONS: PronunciationEntry[] = [
@@ -194,6 +226,7 @@ function loadState(): PersistedState {
           : [...DEFAULT_VOICE_PRESETS],
         projects: Array.isArray(parsed.projects) ? parsed.projects : [],
         clips: Array.isArray(parsed.clips) ? parsed.clips : [],
+        scenes: Array.isArray(parsed.scenes) ? parsed.scenes : [],
       };
     }
   } catch {
@@ -204,6 +237,7 @@ function loadState(): PersistedState {
     voicePresets: [...DEFAULT_VOICE_PRESETS],
     projects: [],
     clips: [],
+    scenes: [],
   };
   saveState(initial);
   return initial;
@@ -326,6 +360,7 @@ export function deleteVoicePreset(id: string): boolean {
 
 export function saveStoredClip(params: {
   id?: string;
+  fileName?: string;
   wavBuffer: Buffer;
   encodedBuffer?: Buffer;
   format: AudioFormat;
@@ -364,6 +399,7 @@ export function saveStoredClip(params: {
 
   const record: StoredClipRecord = {
     id,
+    fileName: params.fileName,
     wavFileName,
     encodedFileName,
     format: params.format,
@@ -532,4 +568,52 @@ export function deleteProjectClip(projectId: string, clipId: string): StudioProj
   proj.updatedAt = new Date().toISOString();
   saveState(stateCache);
   return proj;
+}
+
+// Scene & Take version persistence
+export function saveSceneRecord(
+  input: Omit<SavedSceneRecord, 'createdAt' | 'updatedAt'> & { createdAt?: string }
+): SavedSceneRecord {
+  const now = new Date().toISOString();
+  const existingIdx = stateCache.scenes.findIndex((s) => s.sceneId === input.sceneId);
+  const record: SavedSceneRecord = {
+    ...input,
+    createdAt: existingIdx >= 0 ? stateCache.scenes[existingIdx].createdAt : input.createdAt || now,
+    updatedAt: now,
+  };
+  if (existingIdx >= 0) {
+    stateCache.scenes[existingIdx] = record;
+  } else {
+    stateCache.scenes = [record, ...stateCache.scenes].slice(0, 100);
+  }
+  saveState(stateCache);
+  return record;
+}
+
+export function getSceneRecord(sceneOrMasterClipId: string): SavedSceneRecord | undefined {
+  const matchFn = (s: SavedSceneRecord) =>
+    s.sceneId === sceneOrMasterClipId ||
+    s.sceneMasterClipId === sceneOrMasterClipId ||
+    s.dialogueMasterClipId === sceneOrMasterClipId ||
+    s.takes.some((t) => t.clipId === sceneOrMasterClipId);
+
+  const cached = stateCache.scenes.find(matchFn);
+  if (cached) return cached;
+
+  try {
+    if (fs.existsSync(STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as Partial<PersistedState>;
+      if (Array.isArray(parsed.scenes)) {
+        stateCache.scenes = parsed.scenes;
+        return stateCache.scenes.find(matchFn);
+      }
+    }
+  } catch {
+    // Ignore read error
+  }
+  return undefined;
+}
+
+export function listScenes(): SavedSceneRecord[] {
+  return [...stateCache.scenes];
 }

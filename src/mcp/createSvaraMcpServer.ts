@@ -25,12 +25,14 @@ import {
   mapApiError,
   matchAudioDuration,
   regenerateClipSegment,
+  regenerateTake,
   replaceAudioSegmentFromBuffer,
   resolveInputAudioBuffer,
   synthesizeSpeech,
   transcribeAudioBuffer,
   translateSpeechScript,
 } from '../server/ttsService';
+import { parseScreenplayScript } from '../utils/screenplayParser';
 import { filterVoices } from '../utils/speechLogic';
 import { generateSubtitles, generateWordLevelSrt } from '../utils/subtitleGenerator';
 import type {
@@ -40,8 +42,8 @@ import type {
   SubtitlePreset,
 } from '../types';
 
-export const SVARA_MCP_VERSION = '2.3.0';
-export const SVARA_MCP_BUILD = '2026-11-16.3';
+export const SVARA_MCP_VERSION = '2.4.0';
+export const SVARA_MCP_BUILD = '2026-11-17.1';
 
 const SVARA_MCP_INSTRUCTIONS = `Svara Studio v${SVARA_MCP_VERSION} is a bilingual English, Hindi (हिन्दी), and Hinglish speech production server (MCP + OpenAPI/Plugin) for video creators, reels, documentaries, and podcasts.
 Recommended creator workflow:
@@ -81,17 +83,57 @@ function buildAudioToolResult(
   extraMeta: Record<string, unknown> = {}
 ): CallToolResult {
   const base = publicBaseUrl.replace(/\/$/, '');
-  const fullAudioUrl = `${base}${res.audioUrl}`;
-  const fullDownloadUrl = `${base}${res.downloadUrl || `${res.audioUrl}?download=1`}`;
+  const withBase = (relOrAbs?: string) => {
+    if (!relOrAbs) return undefined;
+    return relOrAbs.startsWith('http') ? relOrAbs : `${base}${relOrAbs}`;
+  };
+  const fullAudioUrl = withBase(res.audioUrl) || `${base}${res.audioUrl}`;
+  const fullDownloadUrl =
+    withBase(res.downloadUrl) || `${base}${res.audioUrl}?download=1`;
   const fullWordSrtUrl = res.clipId
-    ? `${base}${res.wordSrtUrl || `/api/clips/${res.clipId}/subtitles/srt?granularity=word&download=1`}`
+    ? withBase(res.wordSrtUrl) ||
+      `${base}/api/clips/${res.clipId}/subtitles/srt?granularity=word&download=1`
     : undefined;
   const ext = res.format || 'wav';
-  const fileName = `svara-${res.clipId}.${ext}`;
+  const fileName = res.sceneId
+    ? `${res.sceneId}_scene_master.${ext}`
+    : `svara-${res.clipId}.${ext}`;
   const resourceUri = `svara://clips/${fileName}`;
   const durationMs = res.durationMs ?? (res.durationEstimateSec || 1) * 1000;
   const durationSeconds = Number((durationMs / 1000).toFixed(2));
   const voiceUsed = res.voiceUsed || res.voiceName || 'Svara Voice';
+
+  const expandedTakes = res.takes?.map((t) => ({
+    ...t,
+    audioUrl: withBase(t.audioUrl) || t.audioUrl,
+    downloadUrl: withBase(t.downloadUrl) || t.downloadUrl,
+  }));
+
+  const expandedDialogueMaster = res.dialogueMaster
+    ? {
+        ...res.dialogueMaster,
+        audioUrl: withBase(res.dialogueMaster.audioUrl) || res.dialogueMaster.audioUrl,
+        downloadUrl: withBase(res.dialogueMaster.downloadUrl) || res.dialogueMaster.downloadUrl,
+      }
+    : undefined;
+
+  const expandedSceneMaster = res.sceneMaster
+    ? {
+        ...res.sceneMaster,
+        audioUrl: withBase(res.sceneMaster.audioUrl) || res.sceneMaster.audioUrl,
+        downloadUrl: withBase(res.sceneMaster.downloadUrl) || res.sceneMaster.downloadUrl,
+      }
+    : undefined;
+
+  const expandedTimelineManifest = res.timelineManifest
+    ? {
+        ...res.timelineManifest,
+        timeline: res.timelineManifest.timeline.map((entry) => ({
+          ...entry,
+          ...(entry.audioUrl ? { audioUrl: withBase(entry.audioUrl) || entry.audioUrl } : {}),
+        })),
+      }
+    : undefined;
 
   const structuredPayload: Record<string, unknown> = {
     status: 'synthesized',
@@ -132,6 +174,14 @@ function buildAudioToolResult(
     speechEnvelope: res.speechEnvelope ?? [],
     ...(res.segments ? { segments: res.segments } : {}),
     ...(res.stems ? { stems: res.stems } : {}),
+    ...(res.projectId ? { projectId: res.projectId } : {}),
+    ...(res.sceneId ? { sceneId: res.sceneId } : {}),
+    ...(res.outputMode ? { outputMode: res.outputMode } : {}),
+    ...(expandedDialogueMaster ? { dialogueMaster: expandedDialogueMaster } : {}),
+    ...(expandedSceneMaster ? { sceneMaster: expandedSceneMaster } : {}),
+    ...(expandedTakes ? { takes: expandedTakes } : {}),
+    ...(expandedTimelineManifest ? { timelineManifest: expandedTimelineManifest } : {}),
+    ...(res.pacingReport ? { pacingReport: res.pacingReport } : {}),
     ...extraMeta,
   };
 
@@ -145,6 +195,28 @@ function buildAudioToolResult(
       size: res.sizeBytes,
     },
   ];
+
+  if (expandedDialogueMaster && expandedDialogueMaster.clipId !== res.clipId) {
+    content.push({
+      type: 'resource_link',
+      uri: expandedDialogueMaster.downloadUrl,
+      name: `${res.sceneId || 'scene'}_dialogue_master.${ext}`,
+      title: `Dialogue Master (${(expandedDialogueMaster.durationMs / 1000).toFixed(2)}s)`,
+      mimeType: res.mimeType,
+    });
+  }
+
+  if (expandedTakes && expandedTakes.length <= 25) {
+    for (const tk of expandedTakes) {
+      content.push({
+        type: 'resource_link',
+        uri: tk.downloadUrl,
+        name: tk.fileName,
+        title: `${tk.takeId} — ${tk.speakerName} (${(tk.durationMs / 1000).toFixed(2)}s)`,
+        mimeType: 'audio/wav',
+      });
+    }
+  }
 
   // Attach native MCP audio block + binary resource blob when under 16 MB base64
   if (res.audioBase64 && res.audioBase64.length <= 16_000_000) {
@@ -166,10 +238,11 @@ function buildAudioToolResult(
   const rateKhz = ((res.sampleRate ?? 48000) / 1000).toFixed(res.sampleRate === 44100 ? 1 : 0);
   const channelLabel = res.channels === 2 ? 'stereo' : 'mono';
   const wordCount = res.wordTimings?.length ?? 0;
+  const takeSuffix = expandedTakes?.length ? ` · Named Takes: ${expandedTakes.length}` : '';
 
   content.push({
     type: 'text',
-    text: `Synthesized ${durationSeconds}s ${ext.toUpperCase()} (${rateKhz} kHz ${channelLabel}) with ${voiceUsed} via ${res.modelUsed}. Clip ID: ${res.clipId} · Words: ${wordCount} (${structuredPayload.timingSource}). Download: ${fullDownloadUrl}`,
+    text: `Synthesized ${durationSeconds}s ${ext.toUpperCase()} (${rateKhz} kHz ${channelLabel}) with ${voiceUsed} via ${res.modelUsed}. Clip ID: ${res.clipId}${takeSuffix} · Words: ${wordCount} (${structuredPayload.timingSource}). Download: ${fullDownloadUrl}`,
   });
 
   return {
@@ -739,17 +812,31 @@ export function createSvaraMcpServer(publicBaseUrl: string): McpServer {
     }
   );
 
-  // 8. generate_dialogue (up to 6 speakers + stems)
+  // 8. generate_dialogue (scene-aware multi-speaker screenplay engine up to 12 characters + dual masters + named takes)
   server.registerTool(
     'generate_dialogue',
     {
-      title: 'Generate Multi-Speaker Dialogue (2–6 Speakers + Stems)',
+      title: 'Generate Multi-Speaker Dialogue & Named Screenplay Takes',
       description:
-        'Generate multi-speaker podcasts or scenes (2 to 6 speakers) in English, Hindi, or Hinglish with backchanneling (|yeah|, |mhm|), per-line emotion, and optional speaker-separated stems.',
+        'Generate multi-speaker scenes (2 to 12 speakers) from either a formatted screenplay (SCENE/TAKE/PAUSE/ACTION or shorthand `takeId — character (voice) — direction`) or structured turns[]. Enforces per-character voice consistency, keeps acting directions out of spoken text, outputs Dialogue Master WAV, Scene Master WAV (with PAUSE silences), individual named take WAVs, timelineManifest, and pacingReport.',
       inputSchema: {
-        language: z.enum(['en', 'hi', 'bilingual']).default('bilingual'),
-        speed: z.number().min(0.7).max(1.4).default(1.0),
+        language: z.enum(['en', 'hi', 'bilingual']).optional().default('bilingual'),
+        speed: z.number().min(0.7).max(1.4).optional().default(1.0),
+        modelTier: z.enum(['standard', 'expressive', 'keyless']).optional().default('standard'),
         separateStems: z.boolean().optional().default(false),
+        formattedScript: z
+          .string()
+          .optional()
+          .describe('Full scene script (SCENE:/TAKE:/PAUSE:/ACTION: or shorthand `p1_naina_1 — naina (meera) — direction` format).'),
+        outputMode: z
+          .enum(['both', 'single_wav', 'multi_named_wavs'])
+          .optional()
+          .default('both')
+          .describe('Defaults to "both": returns named individual take WAVs plus Dialogue Master and Scene Master WAVs.'),
+        sceneId: z.string().optional(),
+        projectId: z.string().optional(),
+        strictVoiceConsistency: z.boolean().optional().default(false),
+        includeWordLevelSrt: z.boolean().optional().default(false),
         speakers: z
           .array(
             z.object({
@@ -757,10 +844,14 @@ export function createSvaraMcpServer(publicBaseUrl: string): McpServer {
               name: z.string().min(1),
               voiceId: z.string().min(1),
               style: z.string().optional(),
+              pitchRegister: z.enum(['deep', 'balanced', 'bright']).optional(),
+              speed: z.number().min(0.7).max(1.4).optional(),
+              preferredProvider: z.enum(['auto', 'gemini', 'keyless', 'openai', 'elevenlabs']).optional(),
+              seed: z.number().int().optional(),
             })
           )
-          .min(2)
-          .max(6)
+          .min(1)
+          .max(12)
           .optional(),
         speakerAName: z.string().optional(),
         speakerAVoiceId: z.string().optional(),
@@ -771,16 +862,25 @@ export function createSvaraMcpServer(publicBaseUrl: string): McpServer {
         turns: z
           .array(
             z.object({
-              speaker: z.string().min(1),
-              text: z.string().min(1),
+              type: z.enum(['dialogue', 'pause', 'action']).optional(),
+              takeId: z.string().optional(),
+              speaker: z.string().optional().default('A'),
+              text: z.string().optional().default(''),
               emotion: z.string().optional(),
+              direction: z.string().optional(),
+              pauseSeconds: z.number().min(0.2).max(30).optional(),
+              actionText: z.string().optional(),
             })
           )
-          .min(1),
+          .optional(),
       },
     },
     async (args) => {
       try {
+        if (!args.formattedScript?.trim() && (!args.turns || args.turns.length === 0)) {
+          throw new Error('Provide formattedScript or at least one entry in turns.');
+        }
+
         const speakerList = args.speakers?.length
           ? args.speakers.map((s) => {
               const p = VOICE_PRESETS.find((v) => v.id === s.voiceId) ?? VOICE_PRESETS[0];
@@ -790,54 +890,121 @@ export function createSvaraMcpServer(publicBaseUrl: string): McpServer {
                 voiceId: p.id,
                 baseVoice: p.baseVoice,
                 style: s.style || p.defaultStyle,
+                pitchRegister: s.pitchRegister,
+                speed: s.speed,
+                preferredProvider: s.preferredProvider,
+                seed: s.seed,
               };
             })
-          : [
-              (() => {
-                const p = VOICE_PRESETS.find((v) => v.id === (args.speakerAVoiceId || 'vikram')) ?? VOICE_PRESETS[3];
-                return {
-                  id: 'A',
-                  name: args.speakerAName || 'Vikram',
-                  voiceId: p.id,
-                  baseVoice: p.baseVoice,
-                  style: args.speakerAStyle || p.defaultStyle,
-                };
-              })(),
-              (() => {
-                const p = VOICE_PRESETS.find((v) => v.id === (args.speakerBVoiceId || 'ananya')) ?? VOICE_PRESETS[1];
-                return {
-                  id: 'B',
-                  name: args.speakerBName || 'Ananya',
-                  voiceId: p.id,
-                  baseVoice: p.baseVoice,
-                  style: args.speakerBStyle || p.defaultStyle,
-                };
-              })(),
-            ];
+          : args.formattedScript?.trim()
+            ? undefined
+            : [
+                (() => {
+                  const p = VOICE_PRESETS.find((v) => v.id === (args.speakerAVoiceId || 'vikram')) ?? VOICE_PRESETS[3];
+                  return {
+                    id: 'A',
+                    name: args.speakerAName || 'Vikram',
+                    voiceId: p.id,
+                    baseVoice: p.baseVoice,
+                    style: args.speakerAStyle || p.defaultStyle,
+                  };
+                })(),
+                (() => {
+                  const p = VOICE_PRESETS.find((v) => v.id === (args.speakerBVoiceId || 'ananya')) ?? VOICE_PRESETS[1];
+                  return {
+                    id: 'B',
+                    name: args.speakerBName || 'Ananya',
+                    voiceId: p.id,
+                    baseVoice: p.baseVoice,
+                    style: args.speakerBStyle || p.defaultStyle,
+                  };
+                })(),
+              ];
 
         const res = await synthesizeSpeech({
           mode: 'multi',
           language: args.language,
-          modelTier: 'standard',
+          modelTier: args.modelTier,
           text: '',
-          voiceName: speakerList[0].baseVoice,
+          formattedScript: args.formattedScript,
+          outputMode: args.outputMode,
+          sceneId: args.sceneId,
+          projectId: args.projectId,
+          strictVoiceConsistency: args.strictVoiceConsistency,
+          includeWordLevelSrt: args.includeWordLevelSrt,
+          voiceName: speakerList?.[0]?.baseVoice || 'Puck',
           stylePrompt: '',
           speed: args.speed,
           speakerList,
           separateStems: args.separateStems,
-          dialogueLines: args.turns.map((t, i) => ({
+          dialogueLines: args.turns?.map((t, i) => ({
             id: `turn-${i + 1}`,
-            speakerKey: t.speaker,
-            text: t.text,
-            emotion: t.emotion,
+            type: t.type || 'dialogue',
+            takeId: t.takeId,
+            speakerKey: t.speaker || 'A',
+            text: t.text || '',
+            emotion: t.direction || t.emotion,
+            direction: t.direction || t.emotion,
+            pauseSeconds: t.pauseSeconds,
+            actionText: t.actionText,
           })),
           sampleRate: 48000,
           channels: 1,
         });
 
-        return buildAudioToolResult(publicBaseUrl, res, {
-          speakers: speakerList.map((s) => s.name),
-        });
+        return buildAudioToolResult(publicBaseUrl, res);
+      } catch (error) {
+        return handleMcpToolError(error);
+      }
+    }
+  );
+
+  // 8b. parse_screenplay & 8c. regenerate_take
+  server.registerTool(
+    'parse_screenplay',
+    {
+      title: 'Parse Multi-Speech Screenplay & Analyze Pacing',
+      description:
+        'Validate and parse a structured screenplay (SCENE/TAKE/PAUSE/ACTION) or shorthand take script (`p1_naina_1 — naina (meera) — direction`) into cast profiles, timeline items, duplicate-take checks, and Dialogue Pacing Analyzer metrics before synthesis.',
+      inputSchema: {
+        formattedScript: z.string().min(1),
+      },
+    },
+    async ({ formattedScript }) => {
+      const parsed = parseScreenplayScript(formattedScript);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Parsed scene '${parsed.sceneId}': ${parsed.speakers.length} characters, ${parsed.dialogueCount} takes, ${parsed.pauseCount} pauses, ${parsed.actionCount} actions (${parsed.pacingReport.speakerChangesPerMinute} speaker switches/min). Errors: ${parsed.errors.length}, Warnings: ${parsed.warnings.length}.`,
+          },
+        ],
+        structuredContent: { ...parsed },
+      };
+    }
+  );
+
+  server.registerTool(
+    'regenerate_take',
+    {
+      title: 'Regenerate Single Named Take in Multi-Speaker Scene',
+      description:
+        'Nondestructively regenerate one named takeId inside a saved multi-speaker scene. Preserves all other takes and their clipIds, increments takeVersion (v1 -> v2), keeps previousVersions[], updates downstream timeline startMs, and optionally rebuilds Dialogue Master and Scene Master WAVs.',
+      inputSchema: {
+        sceneId: z.string().optional().describe('Scene ID (e.g. office_cabin) or sceneId returned by generate_dialogue.'),
+        clipId: z.string().optional().describe('Optional Scene Master, Dialogue Master, or take clipId used to locate the scene.'),
+        takeId: z.string().min(1).describe('Target takeId to regenerate (e.g. p1_arjun_01).'),
+        text: z.string().optional(),
+        direction: z.string().optional(),
+        voiceId: z.string().optional(),
+        speed: z.number().min(0.7).max(1.4).optional(),
+        rebuildMaster: z.boolean().optional().default(true),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await regenerateTake(args);
+        return buildAudioToolResult(publicBaseUrl, res, { regeneratedTakeId: args.takeId });
       } catch (error) {
         return handleMcpToolError(error);
       }

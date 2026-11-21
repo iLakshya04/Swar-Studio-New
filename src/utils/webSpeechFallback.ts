@@ -1,6 +1,5 @@
 import { VOICE_PRESETS } from '../data/voices';
 import type {
-  DialogueLine,
   GenerateRequestPayload,
   GenerateResponsePayload,
   LanguageMode,
@@ -8,6 +7,7 @@ import type {
   PrebuiltVoiceName,
   WordTiming,
 } from '../types';
+import { parseScreenplayScript } from './screenplayParser';
 import { clampSpeed, detectScriptLanguage } from './speechLogic';
 import { buildFallbackWaveformPeaks } from './generateClient';
 import { generateWordLevelSrt } from './subtitleGenerator';
@@ -142,24 +142,43 @@ export function pickBestWebSpeechVoice(
 }
 
 export function buildWebSpeechScript(
-  payload: Pick<GenerateRequestPayload, 'mode' | 'text' | 'dialogueLines' | 'speakers'>
+  payload: Pick<
+    GenerateRequestPayload,
+    'mode' | 'text' | 'dialogueLines' | 'speakers' | 'speakerList' | 'formattedScript'
+  >
 ): string {
-  if (payload.mode === 'multi' && Array.isArray(payload.dialogueLines)) {
-    const lines = payload.dialogueLines.filter((l) => l.text.trim().length > 0);
-    return lines
-      .map((line) => {
-        const clean = stripTagsForWebSpeech(line.text);
-        if (!clean) return '';
-        const speakerName =
-          line.speakerKey === 'A'
-            ? payload.speakers?.A?.name
-            : line.speakerKey === 'B'
-              ? payload.speakers?.B?.name
-              : undefined;
-        return speakerName ? `${speakerName}: ${clean}` : clean;
-      })
-      .filter(Boolean)
-      .join('. ');
+  if (payload.mode === 'multi') {
+    let lines = payload.dialogueLines;
+    let cast = payload.speakerList;
+    if (payload.formattedScript?.trim()) {
+      const parsed = parseScreenplayScript(payload.formattedScript);
+      lines = parsed.dialogueLines;
+      cast = parsed.speakers;
+    }
+    if (Array.isArray(lines)) {
+      const castMap = new Map<string, string>();
+      if (Array.isArray(cast)) {
+        for (const sp of cast) {
+          if (sp.id) castMap.set(sp.id, sp.name);
+        }
+      }
+      if (payload.speakers) {
+        for (const [key, sp] of Object.entries(payload.speakers)) {
+          if (sp?.name) castMap.set(key, sp.name);
+        }
+      }
+
+      return lines
+        .filter((l) => (l.type || 'dialogue') === 'dialogue' && l.text.trim().length > 0)
+        .map((line) => {
+          const clean = stripTagsForWebSpeech(line.text);
+          if (!clean) return '';
+          const speakerName = castMap.get(line.speakerKey);
+          return speakerName ? `${speakerName}: ${clean}` : clean;
+        })
+        .filter(Boolean)
+        .join('. ');
+    }
   }
   return stripTagsForWebSpeech(payload.text || '');
 }

@@ -1,8 +1,6 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { VOICE_PRESETS } from '../data/voices';
 import type {
   CloneAcousticProfile,
@@ -10,10 +8,9 @@ import type {
   PitchRegister,
   SavedVoicePresetConfig,
 } from '../types';
+import { runFfmpegCommand } from './ffmpegBinary';
 import { listVoicePresets, upsertVoicePreset } from './studioStore';
 import { parseWavBuffer, toMonoPcm } from './wavAudio';
-
-const execFileAsync = promisify(execFile);
 
 function inferExtFromMime(mimeType = ''): string {
   const lower = mimeType.toLowerCase();
@@ -47,10 +44,9 @@ export async function decodeAudioBufferToMono24kPcm(
   const outPath = path.join(tmpDir, 'decoded.wav');
   try {
     await fs.writeFile(inPath, buffer);
-    await execFileAsync(
-      'ffmpeg',
+    await runFfmpegCommand(
       ['-y', '-i', inPath, '-ar', '24000', '-ac', '1', '-f', 'wav', outPath],
-      { timeout: 25000 }
+      25000
     );
     const wavBuf = await fs.readFile(outPath);
     const parsed = parseWavBuffer(wavBuf);
@@ -322,7 +318,7 @@ export async function createClonedVoicePreset(params: {
   let transcript = '';
   let source: CloneAcousticProfile['source'] = 'dsp';
 
-  if (params.optionalAiAnalyze && process.env.GEMINI_API_KEY?.trim()) {
+  if (params.optionalAiAnalyze && (process.env.GEMINI_API_KEY?.trim() || process.env.GEMINI_API_KEYS?.trim() || process.env.GEMINI_API_KEY_2?.trim() || process.env.API_KEY?.trim())) {
     try {
       const aiRes = await Promise.race([
         params.optionalAiAnalyze(params.buffer, mimeType),

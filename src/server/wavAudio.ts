@@ -1,8 +1,6 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type {
   AudioFormat,
   ChannelCount,
@@ -10,8 +8,7 @@ import type {
   SampleRateHz,
   SpeechEnvelopeInterval,
 } from '../types';
-
-const execFileAsync = promisify(execFile);
+import { runFfmpegCommand } from './ffmpegBinary';
 
 export interface ParsedWav {
   sampleRate: number;
@@ -560,6 +557,106 @@ export function stitchWavBuffers(
   return { wavBuffer, durationMs, offsetsMs, speechEnvelope, waveformPeaks };
 }
 
+export type SceneTimelineStitchItem =
+  | { type: 'audio'; wavBuffer: Buffer; takeId?: string }
+  | { type: 'silence'; durationMs: number };
+
+export interface SceneTimelineStitchOffset {
+  type: 'audio' | 'silence';
+  takeId?: string;
+  startMs: number;
+  endMs: number;
+  durationMs: number;
+}
+
+/**
+ * Stitches ordered scene items (audio takes + explicit digital silence PAUSE items)
+ * while inserting a brief natural inter-take gap only when two speech turns are adjacent
+ * without an explicit PAUSE between them.
+ */
+export function stitchSceneTimelineWav(
+  items: SceneTimelineStitchItem[],
+  targetRate: SampleRateHz = 48000,
+  targetChannels: ChannelCount = 1,
+  adjacentTurnGapMs = 130
+): {
+  wavBuffer: Buffer;
+  durationMs: number;
+  offsets: SceneTimelineStitchOffset[];
+  speechEnvelope: SpeechEnvelopeInterval[];
+  waveformPeaks: number[];
+} {
+  const defaultGapSamples = Math.max(0, Math.round((adjacentTurnGapMs / 1000) * targetRate));
+  const prepared: Array<
+    | { type: 'audio'; mono: Int16Array; takeId?: string }
+    | { type: 'silence'; samples: number }
+  > = [];
+  const offsets: SceneTimelineStitchOffset[] = [];
+  let totalSamples = 0;
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const nextItem = items[i + 1];
+    if (item.type === 'silence') {
+      const pauseSamples = Math.max(1, Math.round((Math.max(50, item.durationMs) / 1000) * targetRate));
+      const startMs = Math.round((totalSamples / targetRate) * 1000);
+      totalSamples += pauseSamples;
+      const endMs = Math.round((totalSamples / targetRate) * 1000);
+      offsets.push({
+        type: 'silence',
+        startMs,
+        endMs,
+        durationMs: endMs - startMs,
+      });
+      prepared.push({ type: 'silence', samples: pauseSamples });
+    } else {
+      const parsed = parseWavBuffer(item.wavBuffer);
+      let mono = toMonoPcm(parsed.pcm, parsed.channels);
+      mono = trimSilenceMono(mono, parsed.sampleRate, -44, 40);
+      if (parsed.sampleRate !== targetRate) {
+        mono = resampleMonoPcm(mono, parsed.sampleRate, targetRate);
+      }
+      const startMs = Math.round((totalSamples / targetRate) * 1000);
+      totalSamples += mono.length;
+      const endMs = Math.round((totalSamples / targetRate) * 1000);
+      offsets.push({
+        type: 'audio',
+        takeId: item.takeId,
+        startMs,
+        endMs,
+        durationMs: endMs - startMs,
+      });
+      prepared.push({ type: 'audio', mono, takeId: item.takeId });
+
+      // Add subtle breath gap between consecutive audio items when no explicit silence follows
+      if (nextItem && nextItem.type === 'audio' && defaultGapSamples > 0) {
+        totalSamples += defaultGapSamples;
+        prepared.push({ type: 'silence', samples: defaultGapSamples });
+      }
+    }
+  }
+
+  const combinedMono = new Int16Array(totalSamples);
+  let cursor = 0;
+  for (const part of prepared) {
+    if (part.type === 'audio') {
+      combinedMono.set(part.mono, cursor);
+      cursor += part.mono.length;
+    } else {
+      cursor += part.samples; // Int16Array is already zero-initialized
+    }
+  }
+
+  const normalized = normalizeMonoPcm(combinedMono);
+  const finalPcm = toChannelCount(normalized, targetChannels);
+  const wavBuffer = encodeWavBuffer(finalPcm, targetRate, targetChannels);
+  const durationMs = Math.round((normalized.length / targetRate) * 1000);
+  const speechEnvelope = extractSpeechEnvelope(normalized, targetRate, 1, 25);
+  const waveformPeaks = extractWaveformPeaks(normalized, 1, 120);
+
+  return { wavBuffer, durationMs, offsets, speechEnvelope, waveformPeaks };
+}
+
 export function getAudioMimeType(format: AudioFormat): string {
   switch (format) {
     case 'mp3':
@@ -598,7 +695,7 @@ export async function transcodeWavToFormat(
     }
     args.push(outPath);
 
-    await execFileAsync('ffmpeg', args, { timeout: 25000 });
+    await runFfmpegCommand(args, 25000);
     const outBuffer = await fs.readFile(outPath);
     return {
       buffer: outBuffer,

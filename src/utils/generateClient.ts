@@ -4,6 +4,7 @@ import type {
   WordTiming,
 } from '../types';
 import { validateGeneratePayload } from './speechLogic';
+import { parseScreenplayScript, type ParsedScreenplayResult } from './screenplayParser';
 import { alignWordsToEnvelope, generateWordLevelSrt } from './subtitleGenerator';
 
 export function normalizeWordTimings(timings?: WordTiming[]): WordTiming[] {
@@ -183,8 +184,18 @@ export async function generate(
   }
 
   const fallbackText =
-    payload.mode === 'multi' && Array.isArray(payload.dialogueLines)
-      ? payload.dialogueLines.map((l) => l.text).join(' ')
+    payload.mode === 'multi'
+      ? payload.formattedScript?.trim()
+        ? parseScreenplayScript(payload.formattedScript)
+            .dialogueLines.filter((l) => (l.type || 'dialogue') === 'dialogue')
+            .map((l) => l.text)
+            .join(' ')
+        : Array.isArray(payload.dialogueLines)
+          ? payload.dialogueLines
+              .filter((l) => (l.type || 'dialogue') === 'dialogue')
+              .map((l) => l.text)
+              .join(' ')
+          : payload.text
       : payload.text;
 
   return normalizeGenerateResponse(data, fallbackText, {
@@ -193,6 +204,57 @@ export async function generate(
 }
 
 export const generateSpeech = generate;
+
+export async function parseScreenplayRemote(
+  formattedScript: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<ParsedScreenplayResult> {
+  try {
+    const response = await fetchImpl('/api/screenplay/parse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ formattedScript }),
+    });
+    if (response.ok) {
+      return (await response.json()) as ParsedScreenplayResult;
+    }
+  } catch {
+    // Offline fallback uses identical shared screenplayParser locally
+  }
+  return parseScreenplayScript(formattedScript);
+}
+
+export async function regenerateTakeClient(
+  params: {
+    sceneId?: string;
+    clipId?: string;
+    takeId: string;
+    text?: string;
+    direction?: string;
+    voiceId?: string;
+    speed?: number;
+    rebuildMaster?: boolean;
+  },
+  fetchImpl: typeof fetch = fetch
+): Promise<GenerateResponsePayload> {
+  const response = await fetchImpl('/api/tts/takes/regenerate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+
+  const data = (await response.json()) as GenerateResponsePayload & {
+    error?: string;
+    message?: string;
+    error_code?: string;
+    retryAfterSeconds?: number;
+  };
+  if (!response.ok || !data.audioBase64) {
+    throw buildClientError(data, 'Take regeneration failed.');
+  }
+
+  return normalizeGenerateResponse(data, params.text);
+}
 
 export async function regenerateSegment(
   params: {

@@ -120,17 +120,12 @@ export function selectTtsModel(params: {
   text: string;
   customVoiceDescription?: string;
   dialogueLines?: DialogueLine[];
-}): 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts' | 'keyless:neural-tts' | 'keyless:google-tts' | 'webspeech:os-voice' {
+}): 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts' | 'keyless:edge-neural' | 'keyless:neural-tts' | 'keyless:google-tts' | 'webspeech:os-voice' {
   if (params.modelTier === 'webspeech') {
     return 'webspeech:os-voice';
   }
   if (params.modelTier === 'keyless') {
-    const combinedText =
-      params.mode === 'multi' && params.dialogueLines?.length
-        ? params.dialogueLines.map((l) => l.text).join(' ')
-        : params.text;
-    const lang = detectScriptLanguage(combinedText);
-    return lang === 'en' ? 'keyless:neural-tts' : 'keyless:google-tts';
+    return 'keyless:edge-neural';
   }
   if (params.mode === 'multi' || params.modelTier === 'expressive') {
     return 'gemini-3.8-flash-tts';
@@ -370,22 +365,36 @@ export function validateGeneratePayload(
   payload: Partial<GenerateRequestPayload>
 ): { valid: boolean; error?: string } {
   if (payload.mode === 'multi') {
+    if (payload.formattedScript && payload.formattedScript.trim().length > 0) {
+      return { valid: true };
+    }
     const lines = payload.dialogueLines ?? [];
-    const nonEmptyLines = lines.filter((line) => line.text.trim().length > 0);
+    const nonEmptyLines = lines.filter(
+      (line) => (line.type || 'dialogue') === 'dialogue' && line.text.trim().length > 0
+    );
     if (nonEmptyLines.length === 0) {
       return {
         valid: false,
-        error: 'Enter at least one non-empty dialogue line before generating audio.',
+        error: 'Enter at least one non-empty dialogue line or paste a formatted screenplay before generating audio.',
       };
     }
-    if (
-      (!payload.speakerList || payload.speakerList.length === 0) &&
-      (!payload.speakers?.A?.name?.trim() || !payload.speakers?.B?.name?.trim())
-    ) {
-      return {
-        valid: false,
-        error: 'All active speakers must have display names.',
-      };
+    if (payload.speakerList && payload.speakerList.length > 0) {
+      if (payload.speakerList.some((sp) => !sp.name || !sp.name.trim())) {
+        return {
+          valid: false,
+          error: 'All active cast speakers must have display names.',
+        };
+      }
+      return { valid: true };
+    }
+    if (payload.speakers) {
+      const values = Object.values(payload.speakers);
+      if (values.length > 0 && values.some((sp) => !sp?.name?.trim())) {
+        return {
+          valid: false,
+          error: 'All active speakers must have display names.',
+        };
+      }
     }
     return { valid: true };
   }

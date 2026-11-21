@@ -5,10 +5,19 @@ import {
   BookmarkPlus,
   BookOpen,
   Captions,
+  CheckCircle2,
+  ClipboardPaste,
+  Clock,
+  Download,
+  Film,
+  FileJson,
   Languages,
   Loader2,
+  Play,
   Plus,
   RefreshCw,
+  ShieldCheck,
+  Sparkles,
   Trash2,
   Users,
   Volume2,
@@ -30,6 +39,7 @@ import type {
   GenerateResponsePayload,
   LanguageMode,
   MasteringPreset,
+  MultiSpeechOutputMode,
   PitchRegister,
   SampleRateHz,
   SavedVoicePresetConfig,
@@ -39,6 +49,8 @@ import type {
   SubtitleGranularity,
   VoicePreset,
 } from '../types';
+import { parseScreenplayRemote } from '../utils/generateClient';
+import { type ParsedScreenplayResult } from '../utils/screenplayParser';
 import {
   countWordsAndChars,
   detectScriptLanguage,
@@ -48,6 +60,25 @@ import { generateSubtitles } from '../utils/subtitleGenerator';
 import type { ActiveTrack } from './AudioPlayerBar';
 import { InteractiveWaveform } from './InteractiveWaveform';
 import { VoiceAvatar } from './VoiceAvatar';
+
+const SAMPLE_THRILLER_SCREENPLAY = `SCENE: OFFICE_CABIN
+MOOD: TENSE
+AMBIENCE: AC_HUM
+
+p1_naina_1 — naina (meera) — trailing off at the end
+अर्जुन, मुझे पता है तुम क्या सोच रहे हो। मुझे ख़ुद कल शाम तक नहीं पता था। मैं चाहती थी कि पहले तुमसे बात करूँ, लेकिन…
+
+PAUSE: 1.5
+ACTION: Arjun looks toward the closed glass cabin door before replying.
+
+p1_arjun_1 — arjun (aarav) — restrained calm
+नैना, तुम्हें एक्सप्लेन करने की ज़रूरत नहीं है। कॉन्ग्रैचुलेशन्स। सीरियसली।
+
+p1_khanna_1 — khanna (vikram) — measured corporate authority
+अर्जुन, मुझे पता है आज का अनाउंसमेंट तुम्हारे लिए डिसअपॉइंटिंग था। कभी-कभी हमें ये भी देखना पड़ता है कि अगली ज़िम्मेदारी के लिए कौन तैयार है।
+
+p1_khanna_ph — khanna (vikram) — half-whispered tense phone voice
+उसे तारीख़ पता चल गई है।`;
 
 interface SpeechStudioProps {
   mode: StudioMode;
@@ -88,10 +119,19 @@ interface SpeechStudioProps {
   onOpenPronunciationModal: () => void;
   text: string;
   onTextChange: (val: string) => void;
-  speakers: { A: SpeakerConfig; B: SpeakerConfig };
-  onSpeakersChange: (next: { A: SpeakerConfig; B: SpeakerConfig }) => void;
+  speakerList: SpeakerConfig[];
+  onSpeakerListChange: (next: SpeakerConfig[]) => void;
   dialogueLines: DialogueLine[];
   onDialogueLinesChange: (lines: DialogueLine[]) => void;
+  outputMode: MultiSpeechOutputMode;
+  onOutputModeChange: (mode: MultiSpeechOutputMode) => void;
+  sceneId: string;
+  onSceneIdChange: (id: string) => void;
+  sceneMood?: string;
+  sceneAmbience?: string;
+  onSceneMetaChange: (meta: { mood?: string; ambience?: string }) => void;
+  strictVoiceConsistency: boolean;
+  onStrictVoiceConsistencyChange: (val: boolean) => void;
   latestResult: GenerateResponsePayload | null;
   activeTrack: ActiveTrack | null;
   playbackCurrentTime: number;
@@ -103,6 +143,23 @@ interface SpeechStudioProps {
   onSeek: (seconds: number, autoPlay?: boolean) => void;
   regeneratingSegIdx: number | null;
   onRegenerateSegment: (segmentIndex: number, nextText: string) => Promise<void> | void;
+  regeneratingTakeId: string | null;
+  onRegenerateTake: (params: {
+    takeId: string;
+    text?: string;
+    direction?: string;
+    voiceId?: string;
+    speed?: number;
+  }) => Promise<void> | void;
+  onPlayUrlTrack: (params: {
+    id: string;
+    title: string;
+    subtitle: string;
+    audioUrl: string;
+    downloadUrl: string;
+    durationMs: number;
+    wordTimings?: GenerateResponsePayload['wordTimings'];
+  }) => void;
   isGenerating: boolean;
   errorMessage: string | null;
   onDismissError: () => void;
@@ -148,10 +205,19 @@ export function SpeechStudio({
   onOpenPronunciationModal,
   text,
   onTextChange,
-  speakers,
-  onSpeakersChange,
+  speakerList,
+  onSpeakerListChange,
   dialogueLines,
   onDialogueLinesChange,
+  outputMode,
+  onOutputModeChange,
+  sceneId,
+  onSceneIdChange,
+  sceneMood,
+  sceneAmbience,
+  onSceneMetaChange,
+  strictVoiceConsistency,
+  onStrictVoiceConsistencyChange,
   latestResult,
   activeTrack,
   playbackCurrentTime,
@@ -163,6 +229,9 @@ export function SpeechStudio({
   onSeek,
   regeneratingSegIdx,
   onRegenerateSegment,
+  regeneratingTakeId,
+  onRegenerateTake,
+  onPlayUrlTrack,
   isGenerating,
   errorMessage,
   onDismissError,
@@ -176,7 +245,19 @@ export function SpeechStudio({
   const [newPresetName, setNewPresetName] = useState('');
   const [segmentEdits, setSegmentEdits] = useState<Record<number, string>>({});
 
-  const combinedDialogueText = dialogueLines.map((l) => l.text).join(' ');
+  // Multi-Speech Screenplay Importer & Take Edit States
+  const [showScreenplayImporter, setShowScreenplayImporter] = useState(false);
+  const [rawScreenplayText, setRawScreenplayText] = useState(SAMPLE_THRILLER_SCREENPLAY);
+  const [isParsingScreenplay, setIsParsingScreenplay] = useState(false);
+  const [parsedPreview, setParsedPreview] = useState<ParsedScreenplayResult | null>(null);
+  const [takeEdits, setTakeEdits] = useState<
+    Record<string, { text?: string; direction?: string; voiceId?: string }>
+  >({});
+
+  const combinedDialogueText = dialogueLines
+    .filter((l) => (l.type || 'dialogue') === 'dialogue')
+    .map((l) => l.text)
+    .join(' ');
   const activeTextForStats = mode === 'single' ? text : combinedDialogueText;
   const stats = countWordsAndChars(activeTextForStats);
   const detectedLang = detectScriptLanguage(activeTextForStats);
@@ -195,7 +276,9 @@ export function SpeechStudio({
         }
       });
     } else {
-      const targetId = activeLineId || dialogueLines[dialogueLines.length - 1]?.id;
+      const targetId =
+        activeLineId ||
+        dialogueLines.find((l) => (l.type || 'dialogue') === 'dialogue')?.id;
       if (!targetId) return;
       onDialogueLinesChange(
         dialogueLines.map((line) =>
@@ -242,14 +325,51 @@ export function SpeechStudio({
     }
   };
 
-  const handleAddDialogueLine = () => {
-    const last = dialogueLines[dialogueLines.length - 1];
-    const nextSpeaker: 'A' | 'B' = last?.speakerKey === 'A' ? 'B' : 'A';
+  const handleAddDialogueLine = (rowType: 'dialogue' | 'pause' | 'action' = 'dialogue') => {
+    if (rowType === 'pause') {
+      onDialogueLinesChange([
+        ...dialogueLines,
+        {
+          id: `pause-${Date.now()}`,
+          type: 'pause',
+          speakerKey: 'pause',
+          text: '',
+          pauseSeconds: 1.5,
+        },
+      ]);
+      return;
+    }
+    if (rowType === 'action') {
+      onDialogueLinesChange([
+        ...dialogueLines,
+        {
+          id: `action-${Date.now()}`,
+          type: 'action',
+          speakerKey: 'action',
+          text: '',
+          actionText: 'Character reacts silently.',
+        },
+      ]);
+      return;
+    }
+    const lastSpeech = [...dialogueLines]
+      .reverse()
+      .find((l) => (l.type || 'dialogue') === 'dialogue');
+    const lastIdx = lastSpeech
+      ? speakerList.findIndex((s) => (s.id || s.name) === lastSpeech.speakerKey)
+      : -1;
+    const nextSp = speakerList[(lastIdx + 1) % Math.max(1, speakerList.length)] ?? speakerList[0];
+    const nextOrd =
+      dialogueLines.filter((l) => (l.type || 'dialogue') === 'dialogue').length + 1;
+    const speakerSlug = (nextSp?.name || 'sp').toLowerCase().replace(/[^a-z0-9]+/g, '') || 'sp';
+
     onDialogueLinesChange([
       ...dialogueLines,
       {
         id: `line-${Date.now()}`,
-        speakerKey: nextSpeaker,
+        type: 'dialogue',
+        takeId: `take_${String(nextOrd).padStart(2, '0')}_${speakerSlug}`,
+        speakerKey: nextSp?.id || nextSp?.name || 'A',
         text: '',
       },
     ]);
@@ -266,18 +386,111 @@ export function SpeechStudio({
     );
   };
 
-  const updateSpeaker = (key: 'A' | 'B', voiceId: string) => {
-    const preset = VOICE_PRESETS.find((v) => v.id === voiceId);
-    if (!preset) return;
-    onSpeakersChange({
-      ...speakers,
-      [key]: {
-        ...speakers[key],
-        voiceId: preset.id,
-        baseVoice: preset.baseVoice,
-        style: preset.defaultStyle,
+  const handleAddCastCharacter = () => {
+    if (speakerList.length >= 12) return;
+    const nextPreset = VOICE_PRESETS[speakerList.length % VOICE_PRESETS.length];
+    const nextIndex = speakerList.length + 1;
+    onSpeakerListChange([
+      ...speakerList,
+      {
+        id: `char_${nextIndex}`,
+        name: `Character ${nextIndex}`,
+        voiceId: nextPreset.id,
+        baseVoice: nextPreset.baseVoice,
+        style: nextPreset.defaultStyle,
+        pitchRegister: 'balanced',
+        speed: 1.0,
       },
+    ]);
+  };
+
+  const handleRemoveCastCharacter = (idx: number) => {
+    if (speakerList.length <= 2) return;
+    const removed = speakerList[idx];
+    const nextList = speakerList.filter((_, i) => i !== idx);
+    onSpeakerListChange(nextList);
+    if (removed) {
+      const removedKey = removed.id || removed.name;
+      const fallbackKey = nextList[0].id || nextList[0].name;
+      onDialogueLinesChange(
+        dialogueLines.map((l) =>
+          l.speakerKey === removedKey ? { ...l, speakerKey: fallbackKey } : l
+        )
+      );
+    }
+  };
+
+  const handleUpdateCastMember = (
+    idx: number,
+    updates: Partial<SpeakerConfig>,
+    selectedPresetOrClone?: string
+  ) => {
+    onSpeakerListChange(
+      speakerList.map((sp, i) => {
+        if (i !== idx) return sp;
+        if (selectedPresetOrClone) {
+          const clone = savedPresets.find((p) => p.id === selectedPresetOrClone);
+          if (clone) {
+            const matchedBase =
+              VOICE_PRESETS.find((v) => v.id === clone.voiceId)?.baseVoice || sp.baseVoice;
+            return {
+              ...sp,
+              voiceId: clone.voiceId,
+              baseVoice: matchedBase,
+              style: clone.stylePrompt || sp.style,
+              pitchRegister: clone.pitchRegister || sp.pitchRegister,
+              speed: clone.speed || sp.speed,
+              voiceProfileId: clone.id,
+            };
+          }
+          const preset = VOICE_PRESETS.find((v) => v.id === selectedPresetOrClone);
+          if (preset) {
+            return {
+              ...sp,
+              voiceId: preset.id,
+              baseVoice: preset.baseVoice,
+              style: preset.defaultStyle,
+              voiceProfileId: undefined,
+            };
+          }
+        }
+        return { ...sp, ...updates };
+      })
+    );
+  };
+
+  const handleParseScreenplay = async (applyDirectly = false) => {
+    if (!rawScreenplayText.trim()) return;
+    setIsParsingScreenplay(true);
+    try {
+      const parsed = await parseScreenplayRemote(rawScreenplayText);
+      setParsedPreview(parsed);
+      if (applyDirectly && parsed.errors.length === 0 && parsed.dialogueLines.length > 0) {
+        onSpeakerListChange(parsed.speakers);
+        onDialogueLinesChange(parsed.dialogueLines);
+        onSceneIdChange(parsed.sceneId);
+        onSceneMetaChange({ mood: parsed.mood, ambience: parsed.ambience });
+        onLanguageChange(parsed.detectedLanguage);
+        setShowScreenplayImporter(false);
+      }
+    } finally {
+      setIsParsingScreenplay(false);
+    }
+  };
+
+  const handleDownloadTimelineJson = () => {
+    if (!latestResult?.timelineManifest) return;
+    const blob = new Blob([JSON.stringify(latestResult.timelineManifest, null, 2)], {
+      type: 'application/json;charset=utf-8',
     });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `${latestResult.sceneId || 'scene'}_timeline.json`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    URL.revokeObjectURL(url);
   };
 
   const handleDownloadSubtitles = (
@@ -439,6 +652,22 @@ export function SpeechStudio({
                   <span>Pronunciation ({activePronunciationCount})</span>
                 </button>
 
+                {mode === 'multi' && (
+                  <button
+                    type="button"
+                    data-testid="toggle-screenplay-importer"
+                    onClick={() => setShowScreenplayImporter((prev) => !prev)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] ${
+                      showScreenplayImporter
+                        ? 'border-[#2563EB] bg-blue-50 dark:bg-blue-950/60 text-[#2563EB] dark:text-blue-400'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[#0F172A] dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    <ClipboardPaste className="w-3.5 h-3.5 text-[#2563EB]" />
+                    <span>{showScreenplayImporter ? 'Hide Screenplay Paste' : 'Paste Screenplay'}</span>
+                  </button>
+                )}
+
                 {mode === 'single' && (
                   <div className="flex items-center gap-1">
                     <Languages className="w-3.5 h-3.5 text-slate-400 shrink-0 hidden sm:block" />
@@ -487,77 +716,332 @@ export function SpeechStudio({
                 />
               </div>
             ) : (
-              <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                {dialogueLines.map((line, index) => {
-                  const activeSpeaker = line.speakerKey === 'A' ? speakers.A : speakers.B;
-                  return (
-                    <div key={line.id} className="px-5 py-4 space-y-2.5">
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs font-mono tabular-nums text-slate-400">
-                            {String(index + 1).padStart(2, '0')}
+              <div>
+                {/* Paste-to-Parse Multi-Speech Screenplay Drawer */}
+                {showScreenplayImporter && (
+                  <div className="p-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-semibold text-[#0F172A] dark:text-slate-100">
+                          Paste Multi-Speech Screenplay (`SCENE:` / `PAUSE:` / `ACTION:` or `takeId — speaker (voice) — direction`)
+                        </h3>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Acting directions stay separated in delivery prompts and are never spoken aloud.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRawScreenplayText(SAMPLE_THRILLER_SCREENPLAY);
+                          setParsedPreview(null);
+                        }}
+                        className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        Load Thriller Sample
+                      </button>
+                    </div>
+
+                    <textarea
+                      aria-label="Paste multi-character screenplay"
+                      value={rawScreenplayText}
+                      onChange={(e) => setRawScreenplayText(e.target.value)}
+                      rows={8}
+                      placeholder="Paste structured SCENE:/TAKE:/TEXT: blocks or shorthand takes like: p1_naina_1 — naina (meera) — trailing off..."
+                      className="w-full resize-y rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono leading-relaxed text-[#0F172A] dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
+                    />
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isParsingScreenplay || !rawScreenplayText.trim()}
+                        onClick={() => void handleParseScreenplay(false)}
+                        className="inline-flex items-center gap-1.5 px-3 h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-[#0F172A] dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50"
+                      >
+                        {isParsingScreenplay ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5 text-[#2563EB]" />
+                        )}
+                        <span>Analyze Pacing &amp; Cast</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isParsingScreenplay || !rawScreenplayText.trim()}
+                        onClick={() => void handleParseScreenplay(true)}
+                        className="inline-flex items-center gap-1.5 px-3.5 h-8 rounded-lg bg-[#2563EB] text-white text-xs font-medium hover:bg-blue-700 disabled:bg-blue-400"
+                      >
+                        <span>Parse &amp; Apply to Cast + Timeline</span>
+                      </button>
+                    </div>
+
+                    {parsedPreview && (
+                      <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 space-y-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-semibold">
+                            SCENE: {parsedPreview.sceneId}
                           </span>
-                          <div className="inline-flex rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-0.5">
-                            <button
-                              type="button"
-                              onClick={() => handleUpdateDialogueLine(line.id, { speakerKey: 'A' })}
-                              className={`px-2.5 py-1 text-xs font-medium rounded-xs transition-colors whitespace-nowrap ${
-                                line.speakerKey === 'A'
-                                  ? 'bg-[#0F172A] dark:bg-white text-white dark:text-[#0F172A]'
-                                  : 'text-slate-600 dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-white'
-                              }`}
-                            >
-                              {speakers.A.name}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleUpdateDialogueLine(line.id, { speakerKey: 'B' })}
-                              className={`px-2.5 py-1 text-xs font-medium rounded-xs transition-colors whitespace-nowrap ${
-                                line.speakerKey === 'B'
-                                  ? 'bg-[#2563EB] text-white'
-                                  : 'text-slate-600 dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-white'
-                              }`}
-                            >
-                              {speakers.B.name}
-                            </button>
-                          </div>
-                          <span className="text-xs text-slate-500 dark:text-slate-400">
-                            {activeSpeaker.baseVoice}
+                          <span>{parsedPreview.speakers.length} characters</span>
+                          <span>·</span>
+                          <span>{parsedPreview.dialogueCount} takes</span>
+                          <span>·</span>
+                          <span>{parsedPreview.pauseCount} pauses</span>
+                          <span>·</span>
+                          <span>{parsedPreview.actionCount} actions</span>
+                          <span>·</span>
+                          <span>
+                            {parsedPreview.pacingReport.speakerChangesPerMinute} switches/min (avg{' '}
+                            {parsedPreview.pacingReport.averageTurnDurationSec}s/turn)
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          disabled={dialogueLines.length <= 1}
-                          onClick={() => handleRemoveDialogueLine(line.id)}
-                          aria-label={`Remove dialogue line ${index + 1}`}
-                          className="p-1.5 rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-30 transition-colors"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {parsedPreview.errors.length > 0 && (
+                          <div className="text-red-600 dark:text-red-400 space-y-0.5">
+                            {parsedPreview.errors.map((err, i) => (
+                              <p key={i}>Error: {err}</p>
+                            ))}
+                          </div>
+                        )}
+                        {parsedPreview.warnings.length > 0 && (
+                          <div className="text-amber-700 dark:text-amber-300 space-y-0.5">
+                            {parsedPreview.warnings.map((w, i) => (
+                              <p key={i}>Warning: {w}</p>
+                            ))}
+                          </div>
+                        )}
+                        {parsedPreview.pacingReport.advisories.length > 0 && (
+                          <div className="text-slate-500 dark:text-slate-400 space-y-0.5">
+                            {parsedPreview.pacingReport.advisories.map((adv, i) => (
+                              <p key={i}>Pacing note: {adv}</p>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                      <textarea
-                        aria-label={`Dialogue line ${index + 1} for ${activeSpeaker.name}`}
-                        value={line.text}
-                        onFocus={() => setActiveLineId(line.id)}
-                        onChange={(e) =>
-                          handleUpdateDialogueLine(line.id, { text: e.target.value })
-                        }
-                        rows={3}
-                        placeholder={`Write ${activeSpeaker.name}'s line in English or हिन्दी...`}
-                        className="w-full resize-y bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md px-3 py-2 text-[15px] leading-relaxed text-[#0F172A] dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#2563EB]"
-                      />
-                    </div>
-                  );
-                })}
-                <div className="px-5 py-3">
-                  <button
-                    type="button"
-                    onClick={handleAddDialogueLine}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors whitespace-nowrap"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add Dialogue Turn</span>
-                  </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Scene Metadata Bar */}
+                <div className="px-5 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-950/20 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label
+                      htmlFor="scene-id-input"
+                      className="text-[11px] font-medium text-slate-500 dark:text-slate-400"
+                    >
+                      Scene ID
+                    </label>
+                    <input
+                      id="scene-id-input"
+                      type="text"
+                      value={sceneId}
+                      onChange={(e) => onSceneIdChange(e.target.value)}
+                      className="h-7 w-36 px-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono text-[#0F172A] dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
+                    />
+                    {sceneMood && (
+                      <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                        MOOD: {sceneMood}
+                      </span>
+                    )}
+                    {sceneAmbience && (
+                      <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                        AMBIENCE: {sceneAmbience}
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {speakerList.length} characters ·{' '}
+                    {dialogueLines.filter((l) => (l.type || 'dialogue') === 'dialogue').length} takes
+                  </span>
+                </div>
+
+                <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {dialogueLines.map((line, index) => {
+                    const rowType = line.type || 'dialogue';
+
+                    if (rowType === 'pause') {
+                      return (
+                        <div
+                          key={line.id}
+                          className="px-5 py-2.5 bg-slate-50/70 dark:bg-slate-950/40 flex items-center justify-between gap-3"
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <span className="text-xs font-mono tabular-nums text-slate-400">
+                              {String(index + 1).padStart(2, '0')}
+                            </span>
+                            <Clock className="w-3.5 h-3.5 text-[#2563EB]" />
+                            <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                              PAUSE
+                            </span>
+                            <input
+                              type="number"
+                              min={0.2}
+                              max={30}
+                              step={0.1}
+                              aria-label={`Pause seconds at row ${index + 1}`}
+                              value={line.pauseSeconds ?? 1.5}
+                              onChange={(e) =>
+                                handleUpdateDialogueLine(line.id, {
+                                  pauseSeconds: Math.max(0.2, Math.min(30, Number(e.target.value) || 0.5)),
+                                })
+                              }
+                              className="w-20 h-7 px-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono tabular-nums text-[#0F172A] dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
+                            />
+                            <span className="text-xs text-slate-500 dark:text-slate-400">
+                              sec digital silence (Scene Master only)
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={dialogueLines.length <= 1}
+                            onClick={() => handleRemoveDialogueLine(line.id)}
+                            aria-label={`Remove pause row ${index + 1}`}
+                            className="p-1.5 rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-30 transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    if (rowType === 'action') {
+                      return (
+                        <div
+                          key={line.id}
+                          className="px-5 py-2.5 bg-amber-50/40 dark:bg-amber-950/15 flex items-center justify-between gap-3"
+                        >
+                          <div className="flex items-center gap-2.5 flex-1 min-w-0">
+                            <span className="text-xs font-mono tabular-nums text-slate-400">
+                              {String(index + 1).padStart(2, '0')}
+                            </span>
+                            <Film className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                            <span className="text-xs font-semibold text-amber-800 dark:text-amber-300 shrink-0">
+                              ACTION
+                            </span>
+                            <input
+                              type="text"
+                              aria-label={`Action cue at row ${index + 1}`}
+                              value={line.actionText ?? ''}
+                              onChange={(e) =>
+                                handleUpdateDialogueLine(line.id, { actionText: e.target.value })
+                              }
+                              placeholder="Visual animation cue (preserved in manifest, never spoken)..."
+                              className="flex-1 h-7 px-2.5 rounded border border-amber-200 dark:border-amber-900/60 bg-white dark:bg-slate-900 text-xs text-[#0F172A] dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            disabled={dialogueLines.length <= 1}
+                            onClick={() => handleRemoveDialogueLine(line.id)}
+                            aria-label={`Remove action row ${index + 1}`}
+                            className="p-1.5 rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-30 transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    const activeSpeaker =
+                      speakerList.find((s) => (s.id || s.name) === line.speakerKey) ??
+                      speakerList[0];
+
+                    return (
+                      <div key={line.id} className="px-5 py-3.5 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-mono tabular-nums text-slate-400">
+                              {String(index + 1).padStart(2, '0')}
+                            </span>
+                            <input
+                              type="text"
+                              aria-label={`Take ID for row ${index + 1}`}
+                              value={line.takeId ?? `take_${String(index + 1).padStart(2, '0')}`}
+                              onChange={(e) =>
+                                handleUpdateDialogueLine(line.id, { takeId: e.target.value })
+                              }
+                              title="Take ID for exported named WAV"
+                              className="h-7 w-28 px-2 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] font-mono text-[#2563EB] dark:text-blue-400 focus:outline-none focus:border-[#2563EB]"
+                            />
+                            <select
+                              aria-label={`Speaker for row ${index + 1}`}
+                              value={activeSpeaker?.id || activeSpeaker?.name || ''}
+                              onChange={(e) =>
+                                handleUpdateDialogueLine(line.id, { speakerKey: e.target.value })
+                              }
+                              className="h-7 px-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-[#0F172A] dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
+                            >
+                              {speakerList.map((sp, spIdx) => {
+                                const keyVal = sp.id || sp.name || String(spIdx);
+                                return (
+                                  <option key={keyVal} value={keyVal}>
+                                    {sp.name} ({sp.baseVoice})
+                                  </option>
+                                );
+                              })}
+                            </select>
+                            <input
+                              type="text"
+                              aria-label={`Acting direction for row ${index + 1}`}
+                              value={line.direction ?? line.emotion ?? ''}
+                              onChange={(e) =>
+                                handleUpdateDialogueLine(line.id, {
+                                  direction: e.target.value,
+                                  emotion: e.target.value,
+                                })
+                              }
+                              placeholder="Acting direction (style only, not spoken)"
+                              className="h-7 w-56 px-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-600 dark:text-slate-300 placeholder:text-slate-400 focus:outline-none focus:border-[#2563EB]"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            disabled={dialogueLines.length <= 1}
+                            onClick={() => handleRemoveDialogueLine(line.id)}
+                            aria-label={`Remove dialogue line ${index + 1}`}
+                            className="p-1.5 rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-30 transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                        <textarea
+                          aria-label={`Dialogue line ${index + 1} for ${activeSpeaker?.name || 'Speaker'}`}
+                          value={line.text}
+                          onFocus={() => setActiveLineId(line.id)}
+                          onChange={(e) =>
+                            handleUpdateDialogueLine(line.id, { text: e.target.value })
+                          }
+                          rows={2}
+                          placeholder={`Write ${activeSpeaker?.name || 'Speaker'}'s spoken dialogue in English or हिन्दी...`}
+                          className="w-full resize-y bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md px-3 py-2 text-[15px] leading-relaxed text-[#0F172A] dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#2563EB]"
+                        />
+                      </div>
+                    );
+                  })}
+
+                  <div className="px-5 py-3 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleAddDialogueLine('dialogue')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add Dialogue Turn</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleAddDialogueLine('pause')}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors whitespace-nowrap"
+                    >
+                      <Clock className="w-3.5 h-3.5 text-[#2563EB]" />
+                      <span>Add Pause</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleAddDialogueLine('action')}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors whitespace-nowrap"
+                    >
+                      <Film className="w-3.5 h-3.5 text-amber-600" />
+                      <span>Add Action Cue</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -706,7 +1190,9 @@ export function SpeechStudio({
                 </div>
               </div>
 
-              {latestResult.segments && latestResult.segments.length > 0 && (
+              {latestResult.segments &&
+                latestResult.segments.length > 0 &&
+                !(latestResult.takes && latestResult.takes.length > 0) && (
                 <div className="border-t border-slate-100 dark:border-slate-800 pt-3 divide-y divide-slate-100 dark:divide-slate-800">
                   {latestResult.segments.map((seg) => {
                     const draftText = segmentEdits[seg.index] ?? seg.text;
@@ -754,6 +1240,259 @@ export function SpeechStudio({
                           )}
                           <span>{isRegening ? 'Regenerating...' : 'Regenerate Line'}</span>
                         </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          ) : null}
+
+          {/* Multi-Speech Named Takes, Dual Masters & Timeline Manifest Drawer */}
+          {latestResult && (latestResult.takes?.length || latestResult.sceneMaster) ? (
+            <section
+              aria-label="Multi-speech named takes and dual masters"
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#0F172A] dark:text-slate-100">
+                    Scene Exports &amp; Named Takes ({latestResult.sceneId || 'scene_01'})
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Output mode: <span className="font-mono">{latestResult.outputMode || 'both'}</span>
+                    {latestResult.pacingReport
+                      ? ` · ${latestResult.pacingReport.speakerChangesPerMinute} switches/min · ${latestResult.pacingReport.pauseCount} pauses`
+                      : ''}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {latestResult.sceneMaster && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onPlayUrlTrack({
+                            id: latestResult.sceneMaster!.clipId,
+                            title: `${latestResult.sceneId || 'Scene'} — Scene Master (with pauses)`,
+                            subtitle: `${(latestResult.sceneMaster!.durationMs / 1000).toFixed(2)}s · Scene Master`,
+                            audioUrl: latestResult.sceneMaster!.audioUrl,
+                            downloadUrl: latestResult.sceneMaster!.downloadUrl,
+                            durationMs: latestResult.sceneMaster!.durationMs,
+                            wordTimings: latestResult.wordTimings,
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded-lg bg-[#2563EB] text-white text-xs font-medium hover:bg-blue-700"
+                      >
+                        <Play className="w-3 h-3" />
+                        <span>
+                          Scene Master ({(latestResult.sceneMaster.durationMs / 1000).toFixed(1)}s)
+                        </span>
+                      </button>
+                      <a
+                        href={latestResult.sceneMaster.downloadUrl}
+                        download={`${latestResult.sceneId || 'scene'}_scene_master.wav`}
+                        className="inline-flex items-center gap-1 px-2.5 h-8 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>.WAV</span>
+                      </a>
+                    </>
+                  )}
+
+                  {latestResult.dialogueMaster && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onPlayUrlTrack({
+                            id: latestResult.dialogueMaster!.clipId,
+                            title: `${latestResult.sceneId || 'Scene'} — Dialogue Master (speech only)`,
+                            subtitle: `${(latestResult.dialogueMaster!.durationMs / 1000).toFixed(2)}s · Dialogue Master`,
+                            audioUrl: latestResult.dialogueMaster!.audioUrl,
+                            downloadUrl: latestResult.dialogueMaster!.downloadUrl,
+                            durationMs: latestResult.dialogueMaster!.durationMs,
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-[#0F172A] dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700"
+                      >
+                        <Play className="w-3 h-3" />
+                        <span>
+                          Dialogue Master ({(latestResult.dialogueMaster.durationMs / 1000).toFixed(1)}s)
+                        </span>
+                      </button>
+                      <a
+                        href={latestResult.dialogueMaster.downloadUrl}
+                        download={`${latestResult.sceneId || 'scene'}_dialogue_master.wav`}
+                        className="inline-flex items-center gap-1 px-2.5 h-8 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>.WAV</span>
+                      </a>
+                    </>
+                  )}
+
+                  {latestResult.timelineManifest && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadTimelineJson}
+                      className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      <FileJson className="w-3.5 h-3.5 text-[#2563EB]" />
+                      <span>Timeline JSON</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {latestResult.pacingReport?.advisories &&
+                latestResult.pacingReport.advisories.length > 0 && (
+                  <div className="rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 px-3 py-2 text-xs text-slate-600 dark:text-slate-300 space-y-0.5">
+                    {latestResult.pacingReport.advisories.map((adv, idx) => (
+                      <p key={idx}>• {adv}</p>
+                    ))}
+                  </div>
+                )}
+
+              {latestResult.takes && latestResult.takes.length > 0 && (
+                <div className="border-t border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+                  {latestResult.takes.map((tk) => {
+                    const draft = takeEdits[tk.takeId] || {};
+                    const nextText = draft.text ?? tk.text;
+                    const nextDirection = draft.direction ?? tk.direction ?? '';
+                    const isRegening = regeneratingTakeId === tk.takeId;
+
+                    return (
+                      <div key={tk.takeId} className="py-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 font-mono font-semibold text-[#2563EB] dark:text-blue-400">
+                              {tk.takeId} · v{tk.takeVersion}
+                            </span>
+                            <span className="font-semibold text-[#0F172A] dark:text-slate-100">
+                              {tk.speakerName}
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                              {(tk.timelineStartMs / 1000).toFixed(2)}s · {(tk.durationMs / 1000).toFixed(2)}s
+                            </span>
+                            <span
+                              title={tk.consistencyWarning || 'Voice profile verified'}
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium ${
+                                tk.status === 'complete'
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                                  : 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'
+                              }`}
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              <span>{tk.status}</span>
+                            </span>
+                            <span className="text-[11px] font-mono text-slate-400">
+                              {tk.fileName}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onPlayUrlTrack({
+                                  id: tk.clipId,
+                                  title: `${tk.takeId} (${tk.speakerName})`,
+                                  subtitle: `${tk.fileName} · ${tk.modelUsed}`,
+                                  audioUrl: tk.audioUrl,
+                                  downloadUrl: tk.downloadUrl,
+                                  durationMs: tk.durationMs,
+                                  wordTimings: tk.wordTimings,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                            >
+                              <Play className="w-3 h-3" />
+                              <span>Play</span>
+                            </button>
+                            <a
+                              href={tk.downloadUrl}
+                              download={tk.fileName}
+                              className="inline-flex items-center gap-1 px-2.5 h-7 rounded-md border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>{tk.fileName}</span>
+                            </a>
+                            <button
+                              type="button"
+                              disabled={isRegening || isGenerating}
+                              onClick={() =>
+                                onRegenerateTake({
+                                  takeId: tk.takeId,
+                                  text: nextText,
+                                  direction: nextDirection || undefined,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 h-7 rounded-md bg-[#0F172A] dark:bg-[#2563EB] text-white text-xs font-medium hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-50"
+                            >
+                              {isRegening ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <RefreshCw className="w-3 h-3" />
+                              )}
+                              <span>{isRegening ? 'Re-taking...' : 'Re-take'}</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <input
+                            type="text"
+                            aria-label={`Direction for take ${tk.takeId}`}
+                            value={nextDirection}
+                            onChange={(e) =>
+                              setTakeEdits((prev) => ({
+                                ...prev,
+                                [tk.takeId]: { ...prev[tk.takeId], direction: e.target.value },
+                              }))
+                            }
+                            placeholder="Acting direction (style only)"
+                            className="h-8 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-600 dark:text-slate-300 focus:outline-none focus:border-[#2563EB]"
+                          />
+                          <input
+                            type="text"
+                            aria-label={`Dialogue text for take ${tk.takeId}`}
+                            value={nextText}
+                            onChange={(e) =>
+                              setTakeEdits((prev) => ({
+                                ...prev,
+                                [tk.takeId]: { ...prev[tk.takeId], text: e.target.value },
+                              }))
+                            }
+                            className="sm:col-span-2 h-8 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-[#0F172A] dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
+                          />
+                        </div>
+
+                        {tk.previousVersions && tk.previousVersions.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                            <span>Previous takes:</span>
+                            {tk.previousVersions.map((pv) => (
+                              <button
+                                key={`${tk.takeId}-v${pv.version}`}
+                                type="button"
+                                onClick={() =>
+                                  onPlayUrlTrack({
+                                    id: pv.clipId,
+                                    title: `${tk.takeId} v${pv.version} (Archived)`,
+                                    subtitle: `${(pv.durationMs / 1000).toFixed(2)}s · ${pv.modelUsed}`,
+                                    audioUrl: pv.audioUrl,
+                                    downloadUrl: pv.downloadUrl,
+                                    durationMs: pv.durationMs,
+                                  })
+                                }
+                                className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-mono"
+                              >
+                                Play v{pv.version} ({(pv.durationMs / 1000).toFixed(1)}s)
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -975,89 +1714,155 @@ export function SpeechStudio({
             </>
           ) : (
             <div className="space-y-3">
-              <h2 className="text-sm font-semibold text-[#0F172A] dark:text-slate-100">
-                Dual-Speaker Cast
-              </h2>
-              {(['A', 'B'] as const).map((key) => {
-                const sp = speakers[key];
-                return (
-                  <div
-                    key={key}
-                    className="pt-3 border-t border-slate-100 dark:border-slate-800 first:border-t-0 first:pt-0 space-y-2"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                        Speaker {key}
-                      </span>
-                      <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                        Base: {sp.baseVoice}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-[#0F172A] dark:text-slate-100">
+                  Scene Cast ({speakerList.length}/12)
+                </h2>
+                <button
+                  type="button"
+                  disabled={speakerList.length >= 12}
+                  onClick={handleAddCastCharacter}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-[#2563EB] dark:text-blue-400 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-40 whitespace-nowrap"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>Add Character</span>
+                </button>
+              </div>
+
+              <div className="space-y-3 max-h-[380px] overflow-y-auto pr-1">
+                {speakerList.map((sp, idx) => {
+                  const selectVal = sp.voiceProfileId || sp.voiceId;
+                  return (
+                    <div
+                      key={`${sp.id || idx}-${idx}`}
+                      className="pt-3 border-t border-slate-100 dark:border-slate-800 first:border-t-0 first:pt-0 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                          Character #{idx + 1}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                            Base: {sp.baseVoice}
+                          </span>
+                          {speakerList.length > 2 && (
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveCastCharacter(idx)}
+                              aria-label={`Remove character ${sp.name}`}
+                              className="p-1 rounded text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label
+                            htmlFor={`speaker-${idx}-name`}
+                            className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1"
+                          >
+                            Name
+                          </label>
+                          <input
+                            id={`speaker-${idx}-name`}
+                            type="text"
+                            value={sp.name}
+                            onChange={(e) =>
+                              handleUpdateCastMember(idx, { name: e.target.value })
+                            }
+                            className="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-[#0F172A] dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`speaker-${idx}-voice`}
+                            className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1"
+                          >
+                            Persona / Clone
+                          </label>
+                          <select
+                            id={`speaker-${idx}-voice`}
+                            value={selectVal}
+                            onChange={(e) => handleUpdateCastMember(idx, {}, e.target.value)}
+                            className="w-full h-8 px-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-[#0F172A] dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
+                          >
+                            <optgroup label="Prebuilt Personas">
+                              {VOICE_PRESETS.map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {v.name} ({v.language})
+                                </option>
+                              ))}
+                            </optgroup>
+                            {savedPresets.length > 0 && (
+                              <optgroup label="Saved & Cloned Voices">
+                                {savedPresets.map((cp) => (
+                                  <option key={cp.id} value={cp.id}>
+                                    {cp.name}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
+                          </select>
+                        </div>
+                      </div>
                       <div>
                         <label
-                          htmlFor={`speaker-${key}-name`}
+                          htmlFor={`speaker-${idx}-style`}
                           className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1"
                         >
-                          Name
+                          Locked Character Style
                         </label>
                         <input
-                          id={`speaker-${key}-name`}
+                          id={`speaker-${idx}-style`}
                           type="text"
-                          value={sp.name}
+                          value={sp.style}
                           onChange={(e) =>
-                            onSpeakersChange({
-                              ...speakers,
-                              [key]: { ...sp, name: e.target.value },
-                            })
+                            handleUpdateCastMember(idx, { style: e.target.value })
                           }
-                          className="w-full h-9 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-[#0F172A] dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
+                          className="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-[#0F172A] dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
                         />
                       </div>
-                      <div>
-                        <label
-                          htmlFor={`speaker-${key}-voice`}
-                          className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1"
-                        >
-                          Persona
-                        </label>
-                        <select
-                          id={`speaker-${key}-voice`}
-                          value={sp.voiceId}
-                          onChange={(e) => updateSpeaker(key, e.target.value)}
-                          className="w-full h-9 px-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-[#0F172A] dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
-                        >
-                          {VOICE_PRESETS.map((v) => (
-                            <option key={v.id} value={v.id}>
-                              {v.name} ({v.language})
-                            </option>
-                          ))}
-                        </select>
-                      </div>
                     </div>
-                    <div>
-                      <label
-                        htmlFor={`speaker-${key}-style`}
-                        className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1"
-                      >
-                        Role Style
-                      </label>
-                      <input
-                        id={`speaker-${key}-style`}
-                        type="text"
-                        value={sp.style}
-                        onChange={(e) =>
-                          onSpeakersChange({
-                            ...speakers,
-                            [key]: { ...sp, style: e.target.value },
-                          })
-                        }
-                        className="w-full h-9 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-[#0F172A] dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
-                      />
-                    </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
+
+              {/* Multi-Speech Export Mode & Voice Consistency Guard */}
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                <div>
+                  <label
+                    htmlFor="multi-output-mode-select"
+                    className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Multi-Speech Output Mode
+                  </label>
+                  <select
+                    id="multi-output-mode-select"
+                    value={outputMode}
+                    onChange={(e) => onOutputModeChange(e.target.value as MultiSpeechOutputMode)}
+                    className="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-[#0F172A] dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
+                  >
+                    <option value="both">Both Masters + Named WAVs (Recommended)</option>
+                    <option value="single_wav">Single Stitched Masters Only</option>
+                    <option value="multi_named_wavs">Individual Named Take WAVs Focus</option>
+                  </select>
+                </div>
+
+                <label className="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={strictVoiceConsistency}
+                    onChange={(e) => onStrictVoiceConsistencyChange(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 dark:border-slate-700 accent-[#2563EB]"
+                  />
+                  <span className="inline-flex items-center gap-1">
+                    <ShieldCheck className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
+                    <span>Strict voice consistency (abort on provider drift)</span>
+                  </span>
+                </label>
+              </div>
             </div>
           )}
 
@@ -1297,9 +2102,9 @@ export function SpeechStudio({
                   onChange={(e) => onEngineTierChange(e.target.value as EngineTier)}
                   className="h-7 px-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] text-[#0F172A] dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
                 >
-                  <option value="standard">Auto (Gemini + Free Keyless)</option>
+                  <option value="standard">Auto (Gemini + Free Neural Fallback)</option>
                   <option value="expressive">Expressive (Auto Fallback)</option>
-                  <option value="keyless">Keyless Unlimited (No API Key)</option>
+                  <option value="keyless">Free Neural Unlimited (No API Key)</option>
                   <option value="webspeech">Browser OS Voices (Offline)</option>
                 </select>
               </div>

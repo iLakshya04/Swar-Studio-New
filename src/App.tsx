@@ -21,6 +21,7 @@ import type {
   HistoryItem,
   LanguageMode,
   MasteringPreset,
+  MultiSpeechOutputMode,
   PitchRegister,
   PronunciationEntry,
   ProviderHealthSnapshot,
@@ -30,7 +31,11 @@ import type {
   StudioMode,
   VoicePreset,
 } from './types';
-import { generate, regenerateSegment } from './utils/generateClient';
+import {
+  generate,
+  regenerateSegment,
+  regenerateTakeClient,
+} from './utils/generateClient';
 import {
   getAvailableWebSpeechVoices,
   isWebSpeechSupported,
@@ -133,21 +138,32 @@ export default function App() {
   const [text, setText] = useState<string>(defaultTemplate.text);
   const [activeClonePitchHz, setActiveClonePitchHz] = useState<number | undefined>(undefined);
 
-  const [speakers, setSpeakers] = useState<{ A: SpeakerConfig; B: SpeakerConfig }>({
-    A: {
+  const [speakerList, setSpeakerList] = useState<SpeakerConfig[]>([
+    {
+      id: 'A',
       name: 'Vikram',
       voiceId: 'vikram',
       baseVoice: 'Puck',
       style: 'Upbeat, conversational bilingual podcast host',
+      pitchRegister: 'balanced',
+      speed: 1.0,
     },
-    B: {
+    {
+      id: 'B',
       name: 'Ananya',
       voiceId: 'ananya',
       baseVoice: 'Zephyr',
       style: 'Warm, articulate co-host',
+      pitchRegister: 'balanced',
+      speed: 1.0,
     },
-  });
+  ]);
   const [dialogueLines, setDialogueLines] = useState<DialogueLine[]>(DEFAULT_DIALOGUE_LINES);
+  const [outputMode, setOutputMode] = useState<MultiSpeechOutputMode>('both');
+  const [sceneId, setSceneId] = useState<string>('scene_01');
+  const [sceneMood, setSceneMood] = useState<string | undefined>(undefined);
+  const [sceneAmbience, setSceneAmbience] = useState<string | undefined>(undefined);
+  const [strictVoiceConsistency, setStrictVoiceConsistency] = useState<boolean>(false);
 
   const [pronunciations, setPronunciations] = useState<PronunciationEntry[]>(() =>
     loadCachedPronunciations()
@@ -159,6 +175,7 @@ export default function App() {
 
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [regeneratingSegIdx, setRegeneratingSegIdx] = useState<number | null>(null);
+  const [regeneratingTakeId, setRegeneratingTakeId] = useState<string | null>(null);
   const [previewingVoiceId, setPreviewingVoiceId] = useState<string | null>(null);
   const [isAuditioningClone, setIsAuditioningClone] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -255,6 +272,7 @@ export default function App() {
         mcpEndpoint?: string;
         providers?: {
           gemini?: boolean;
+          geminiKeyCount?: number;
           openai?: boolean;
           elevenlabs?: boolean;
           keyless?: boolean;
@@ -271,6 +289,7 @@ export default function App() {
         webSpeechSupported: isWebSpeechSupported(),
         providers: {
           gemini: Boolean(data.providers?.gemini),
+          geminiKeyCount: typeof data.providers?.geminiKeyCount === 'number' ? data.providers.geminiKeyCount : undefined,
           openai: Boolean(data.providers?.openai),
           elevenlabs: Boolean(data.providers?.elevenlabs),
           keyless: Boolean(data.providers?.keyless ?? true),
@@ -565,7 +584,10 @@ export default function App() {
       waveformPeaks: data.waveformPeaks,
       segments: data.segments,
       dialogueLines: mode === 'multi' ? dialogueLines : undefined,
-      speakers: mode === 'multi' ? speakers : undefined,
+      speakers:
+        mode === 'multi' && speakerList.length >= 2
+          ? { A: speakerList[0], B: speakerList[1] }
+          : undefined,
     };
 
     setLatestResult(data);
@@ -597,6 +619,17 @@ export default function App() {
 
   const handleGenerate = async () => {
     const parsedTargetDur = Number(targetDurationSec);
+    const speakersRecord =
+      mode === 'multi' && speakerList.length > 0
+        ? Object.assign(
+            {
+              A: speakerList[0],
+              B: speakerList[1] || speakerList[0],
+            },
+            Object.fromEntries(speakerList.map((sp, idx) => [sp.id || String(idx), sp]))
+          )
+        : undefined;
+
     const payload: GenerateRequestPayload = {
       mode,
       language,
@@ -620,21 +653,26 @@ export default function App() {
         Number.isFinite(parsedTargetDur) && parsedTargetDur > 0.4 ? parsedTargetDur : undefined,
       fitMode: Number.isFinite(parsedTargetDur) && parsedTargetDur > 0.4 ? 'stretch' : 'natural',
       pronunciationRules: pronunciations,
-      speakers: mode === 'multi' ? speakers : undefined,
+      speakers: speakersRecord,
+      speakerList: mode === 'multi' ? speakerList : undefined,
       dialogueLines: mode === 'multi' ? dialogueLines : undefined,
+      outputMode: mode === 'multi' ? outputMode : undefined,
+      sceneId: mode === 'multi' ? sceneId.trim() || 'scene_01' : undefined,
+      strictVoiceConsistency: mode === 'multi' ? strictVoiceConsistency : undefined,
     };
 
+    const speakerNameByKey = new Map(speakerList.map((s) => [s.id || s.name, s.name]));
     const fullScript =
       mode === 'multi'
         ? dialogueLines
-            .filter((l) => l.text.trim())
-            .map((l) => `${l.speakerKey === 'A' ? speakers.A.name : speakers.B.name}: ${l.text}`)
+            .filter((l) => (l.type || 'dialogue') === 'dialogue' && l.text.trim())
+            .map((l) => `${speakerNameByKey.get(l.speakerKey) || l.speakerKey}: ${l.text}`)
             .join(' ')
         : text.trim();
 
     const voiceLabel =
       mode === 'multi'
-        ? `${speakers.A.name} & ${speakers.B.name}`
+        ? speakerList.map((s) => s.name).join(', ')
         : voiceDesignMode === 'custom' && customVoiceDescription.trim()
           ? 'Custom Voice Design'
           : `${selectedVoice.name} (${selectedVoice.roleTitle})`;
@@ -802,6 +840,65 @@ export default function App() {
     }
   };
 
+  const handleRegenerateTake = async (params: {
+    takeId: string;
+    text?: string;
+    direction?: string;
+    voiceId?: string;
+    speed?: number;
+  }) => {
+    if (!latestResult?.sceneId && !latestResult?.clipId) return;
+    setRegeneratingTakeId(params.takeId);
+    setErrorMessage(null);
+    try {
+      const data = await regenerateTakeClient({
+        sceneId: latestResult?.sceneId,
+        clipId: latestResult?.clipId,
+        takeId: params.takeId,
+        text: params.text,
+        direction: params.direction,
+        voiceId: params.voiceId,
+        speed: params.speed,
+        rebuildMaster: true,
+      });
+      const updatedScript =
+        data.takes?.map((t) => `${t.speakerName}: ${t.text}`).join(' ') ||
+        speakerList.map((s) => s.name).join(', ');
+      pushGeneratedClip(data, updatedScript, speakerList.map((s) => s.name).join(', '));
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : `Unable to regenerate take '${params.takeId}'.`
+      );
+    } finally {
+      setRegeneratingTakeId(null);
+    }
+  };
+
+  const handlePlayUrlTrack = (params: {
+    id: string;
+    title: string;
+    subtitle: string;
+    audioUrl: string;
+    downloadUrl: string;
+    durationMs: number;
+    wordTimings?: GenerateResponsePayload['wordTimings'];
+  }) => {
+    setActiveTrack({
+      id: params.id,
+      clipId: params.id,
+      title: params.title,
+      subtitle: params.subtitle,
+      audioBase64: '',
+      audioUrl: params.audioUrl,
+      downloadUrl: params.downloadUrl,
+      durationSec: Math.max(0.5, params.durationMs / 1000),
+      sampleRate,
+      channels,
+      wordTimings: params.wordTimings,
+      language,
+    });
+  };
+
   const handlePreviewVoice = async (voice: VoicePreset) => {
     setPreviewingVoiceId(voice.id);
     setErrorMessage(null);
@@ -930,7 +1027,10 @@ export default function App() {
     }
     if (item.mode === 'multi' && item.dialogueLines && item.speakers) {
       setDialogueLines(item.dialogueLines);
-      setSpeakers(item.speakers);
+      setSpeakerList([
+        { id: 'A', ...item.speakers.A },
+        { id: 'B', ...item.speakers.B },
+      ]);
     } else {
       setText(item.fullText);
     }
@@ -1172,10 +1272,22 @@ export default function App() {
                   onOpenPronunciationModal={() => setIsPronunciationModalOpen(true)}
                   text={text}
                   onTextChange={setText}
-                  speakers={speakers}
-                  onSpeakersChange={setSpeakers}
+                  speakerList={speakerList}
+                  onSpeakerListChange={setSpeakerList}
                   dialogueLines={dialogueLines}
                   onDialogueLinesChange={setDialogueLines}
+                  outputMode={outputMode}
+                  onOutputModeChange={setOutputMode}
+                  sceneId={sceneId}
+                  onSceneIdChange={setSceneId}
+                  sceneMood={sceneMood}
+                  sceneAmbience={sceneAmbience}
+                  onSceneMetaChange={(meta) => {
+                    setSceneMood(meta.mood);
+                    setSceneAmbience(meta.ambience);
+                  }}
+                  strictVoiceConsistency={strictVoiceConsistency}
+                  onStrictVoiceConsistencyChange={setStrictVoiceConsistency}
                   latestResult={latestResult}
                   activeTrack={activeTrack}
                   playbackCurrentTime={playback.currentTime}
@@ -1187,6 +1299,9 @@ export default function App() {
                   onSeek={playback.seekTo}
                   regeneratingSegIdx={regeneratingSegIdx}
                   onRegenerateSegment={handleRegenerateSegment}
+                  regeneratingTakeId={regeneratingTakeId}
+                  onRegenerateTake={handleRegenerateTake}
+                  onPlayUrlTrack={handlePlayUrlTrack}
                   isGenerating={isGenerating}
                   errorMessage={errorMessage}
                   onDismissError={() => setErrorMessage(null)}

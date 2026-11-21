@@ -1,7 +1,7 @@
 // server.ts
 import "dotenv/config";
 import express from "express";
-import fs5 from "node:fs";
+import fs6 from "node:fs";
 import path5 from "node:path";
 import { fileURLToPath } from "node:url";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
@@ -389,7 +389,8 @@ function loadState() {
         pronunciations: Array.isArray(parsed.pronunciations) ? parsed.pronunciations : [...DEFAULT_PRONUNCIATIONS],
         voicePresets: Array.isArray(parsed.voicePresets) ? parsed.voicePresets : [...DEFAULT_VOICE_PRESETS],
         projects: Array.isArray(parsed.projects) ? parsed.projects : [],
-        clips: Array.isArray(parsed.clips) ? parsed.clips : []
+        clips: Array.isArray(parsed.clips) ? parsed.clips : [],
+        scenes: Array.isArray(parsed.scenes) ? parsed.scenes : []
       };
     }
   } catch {
@@ -398,7 +399,8 @@ function loadState() {
     pronunciations: [...DEFAULT_PRONUNCIATIONS],
     voicePresets: [...DEFAULT_VOICE_PRESETS],
     projects: [],
-    clips: []
+    clips: [],
+    scenes: []
   };
   saveState(initial);
   return initial;
@@ -495,6 +497,7 @@ function saveStoredClip(params) {
   }
   const record = {
     id,
+    fileName: params.fileName,
     wavFileName,
     encodedFileName,
     format: params.format,
@@ -635,10 +638,42 @@ function deleteProjectClip(projectId, clipId) {
   saveState(stateCache);
   return proj;
 }
+function saveSceneRecord(input) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const existingIdx = stateCache.scenes.findIndex((s) => s.sceneId === input.sceneId);
+  const record = {
+    ...input,
+    createdAt: existingIdx >= 0 ? stateCache.scenes[existingIdx].createdAt : input.createdAt || now,
+    updatedAt: now
+  };
+  if (existingIdx >= 0) {
+    stateCache.scenes[existingIdx] = record;
+  } else {
+    stateCache.scenes = [record, ...stateCache.scenes].slice(0, 100);
+  }
+  saveState(stateCache);
+  return record;
+}
+function getSceneRecord(sceneOrMasterClipId) {
+  const matchFn = (s) => s.sceneId === sceneOrMasterClipId || s.sceneMasterClipId === sceneOrMasterClipId || s.dialogueMasterClipId === sceneOrMasterClipId || s.takes.some((t) => t.clipId === sceneOrMasterClipId);
+  const cached = stateCache.scenes.find(matchFn);
+  if (cached) return cached;
+  try {
+    if (fs.existsSync(STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+      if (Array.isArray(parsed.scenes)) {
+        stateCache.scenes = parsed.scenes;
+        return stateCache.scenes.find(matchFn);
+      }
+    }
+  } catch {
+  }
+  return void 0;
+}
 
 // src/server/ttsService.ts
 import crypto2 from "node:crypto";
-import { GoogleGenAI, ThinkingLevel } from "@google/genai";
+import { ThinkingLevel } from "@google/genai";
 
 // src/utils/pronunciationAndEmotion.ts
 var EMOTION_STYLE_MAP = {
@@ -796,9 +831,7 @@ function selectTtsModel(params) {
     return "webspeech:os-voice";
   }
   if (params.modelTier === "keyless") {
-    const combinedText = params.mode === "multi" && params.dialogueLines?.length ? params.dialogueLines.map((l) => l.text).join(" ") : params.text;
-    const lang = detectScriptLanguage(combinedText);
-    return lang === "en" ? "keyless:neural-tts" : "keyless:google-tts";
+    return "keyless:edge-neural";
   }
   if (params.mode === "multi" || params.modelTier === "expressive") {
     return "gemini-3.8-flash-tts";
@@ -966,19 +999,36 @@ ${para}`;
 }
 function validateGeneratePayload(payload) {
   if (payload.mode === "multi") {
+    if (payload.formattedScript && payload.formattedScript.trim().length > 0) {
+      return { valid: true };
+    }
     const lines = payload.dialogueLines ?? [];
-    const nonEmptyLines = lines.filter((line) => line.text.trim().length > 0);
+    const nonEmptyLines = lines.filter(
+      (line) => (line.type || "dialogue") === "dialogue" && line.text.trim().length > 0
+    );
     if (nonEmptyLines.length === 0) {
       return {
         valid: false,
-        error: "Enter at least one non-empty dialogue line before generating audio."
+        error: "Enter at least one non-empty dialogue line or paste a formatted screenplay before generating audio."
       };
     }
-    if ((!payload.speakerList || payload.speakerList.length === 0) && (!payload.speakers?.A?.name?.trim() || !payload.speakers?.B?.name?.trim())) {
-      return {
-        valid: false,
-        error: "All active speakers must have display names."
-      };
+    if (payload.speakerList && payload.speakerList.length > 0) {
+      if (payload.speakerList.some((sp) => !sp.name || !sp.name.trim())) {
+        return {
+          valid: false,
+          error: "All active cast speakers must have display names."
+        };
+      }
+      return { valid: true };
+    }
+    if (payload.speakers) {
+      const values = Object.values(payload.speakers);
+      if (values.length > 0 && values.some((sp) => !sp?.name?.trim())) {
+        return {
+          valid: false,
+          error: "All active speakers must have display names."
+        };
+      }
     }
     return { valid: true };
   }
@@ -1398,20 +1448,522 @@ ${events.join("\n")}
 `;
 }
 
+// src/utils/screenplayParser.ts
+var DEFAULT_FALLBACK_ORDER = ["meera", "aarav", "vikram", "ananya", "ethan", "clara"];
+function resolveVoicePresetHint(voiceHint, speakerIndex) {
+  if (voiceHint && voiceHint.trim()) {
+    const q = voiceHint.trim().toLowerCase();
+    const found = VOICE_PRESETS.find(
+      (v) => v.id.toLowerCase() === q || v.name.toLowerCase() === q
+    );
+    if (found) return { preset: found, matchedExact: true };
+    const partial = VOICE_PRESETS.find(
+      (v) => v.name.toLowerCase().includes(q) || v.roleTitle.toLowerCase().includes(q) || v.baseVoice.toLowerCase() === q
+    );
+    if (partial) return { preset: partial, matchedExact: true };
+  }
+  const fallbackId = DEFAULT_FALLBACK_ORDER[speakerIndex % DEFAULT_FALLBACK_ORDER.length];
+  const preset = VOICE_PRESETS.find((v) => v.id === fallbackId) ?? VOICE_PRESETS[0];
+  return { preset, matchedExact: false };
+}
+function normalizeCharacterKey(name) {
+  return name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "speaker";
+}
+function sanitizeTakeId(raw, fallbackIndex) {
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
+  return cleaned || `take_${String(fallbackIndex).padStart(2, "0")}`;
+}
+function titleCaseName(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return "Speaker";
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+function analyzeDialoguePacing(lines, speakers = []) {
+  const speechTurns = lines.filter((l) => (l.type || "dialogue") === "dialogue" && l.text.trim());
+  const pauses = lines.filter((l) => l.type === "pause");
+  const actions = lines.filter((l) => l.type === "action");
+  if (speechTurns.length === 0) {
+    return {
+      totalTurns: 0,
+      uniqueSpeakers: 0,
+      estimatedDurationSec: 0,
+      speakerChangesPerMinute: 0,
+      averageTurnDurationSec: 0,
+      shortTurnCount: 0,
+      extendedMonologueCount: 0,
+      pauseCount: pauses.length,
+      actionCount: actions.length,
+      advisories: []
+    };
+  }
+  let totalSpeechSec = 0;
+  let shortTurnCount = 0;
+  let extendedMonologueCount = 0;
+  let speakerSwitches = 0;
+  let prevSpeaker = null;
+  const uniqueSpeakerSet = /* @__PURE__ */ new Set();
+  for (const turn of speechTurns) {
+    uniqueSpeakerSet.add(turn.speakerKey);
+    if (prevSpeaker !== null && prevSpeaker !== turn.speakerKey) {
+      speakerSwitches += 1;
+    }
+    prevSpeaker = turn.speakerKey;
+    const { words, estimatedSeconds } = countWordsAndChars(turn.text);
+    const turnSec = Math.max(0.8, estimatedSeconds);
+    totalSpeechSec += turnSec;
+    if (words <= 8) shortTurnCount += 1;
+    if (words >= 45) extendedMonologueCount += 1;
+  }
+  const pauseTotalSec = pauses.reduce((acc, p) => acc + Math.max(0.2, p.pauseSeconds || 1), 0);
+  const estimatedDurationSec = Number((totalSpeechSec + pauseTotalSec).toFixed(1));
+  const durationMinutes = Math.max(0.15, estimatedDurationSec / 60);
+  const speakerChangesPerMinute = Number((speakerSwitches / durationMinutes).toFixed(1));
+  const averageTurnDurationSec = Number((totalSpeechSec / speechTurns.length).toFixed(1));
+  const advisories = [];
+  if (speakerChangesPerMinute > 16 && speechTurns.length >= 6) {
+    advisories.push(
+      `Rapid speaker switching (${speakerChangesPerMinute}/min). Consider merging adjacent beats or adding explicit PAUSE: 1.5 reaction beats.`
+    );
+  }
+  if (shortTurnCount >= Math.max(4, Math.ceil(speechTurns.length * 0.55))) {
+    advisories.push(
+      `${shortTurnCount} of ${speechTurns.length} dialogue turns are brief (<8 words). Grouping closely connected beats improves dramatic continuity.`
+    );
+  }
+  if (pauses.length === 0 && speechTurns.length >= 6) {
+    advisories.push(
+      "No silent reaction PAUSE cues found. Adding PAUSE: 1.5\u20132.0 intervals gives animated scenes breathing room."
+    );
+  }
+  if (extendedMonologueCount > 0) {
+    advisories.push(
+      `${extendedMonologueCount} extended monologue turn(s) (>=45 words) detected \u2014 ideal for uninterrupted single-take pacing.`
+    );
+  }
+  return {
+    totalTurns: speechTurns.length,
+    uniqueSpeakers: Math.max(uniqueSpeakerSet.size, speakers.length > 0 ? uniqueSpeakerSet.size : 0),
+    estimatedDurationSec,
+    speakerChangesPerMinute,
+    averageTurnDurationSec,
+    shortTurnCount,
+    extendedMonologueCount,
+    pauseCount: pauses.length,
+    actionCount: actions.length,
+    advisories
+  };
+}
+var SHORTHAND_HEADER_REGEX = /^([a-zA-Z0-9][a-zA-Z0-9_-]{1,48})\s*(?:—|–|--)\s*([^(\n—–]+?)(?:\s*\(([^)\n]+)\))?(?:\s*(?:—|–|--)\s*(.+))?$/;
+function parseScreenplayScript(rawInput) {
+  const lines = rawInput.replace(/\r\n/g, "\n").split("\n");
+  let sceneId = "scene_01";
+  let mood;
+  let ambience;
+  const warnings = [];
+  const errors = [];
+  const parsedLines = [];
+  const speakerRegistry = /* @__PURE__ */ new Map();
+  const seenTakeIds = /* @__PURE__ */ new Set();
+  const registerSpeaker = (charRaw, voiceHintRaw) => {
+    const key = normalizeCharacterKey(charRaw);
+    const existing = speakerRegistry.get(key);
+    if (existing) {
+      if (voiceHintRaw && !existing.voiceId) {
+        const resolved = resolveVoicePresetHint(voiceHintRaw, speakerRegistry.size);
+        existing.voiceId = resolved.preset.id;
+        existing.baseVoice = resolved.preset.baseVoice;
+      }
+      return existing;
+    }
+    const { preset, matchedExact } = resolveVoicePresetHint(
+      voiceHintRaw,
+      speakerRegistry.size
+    );
+    if (voiceHintRaw && !matchedExact) {
+      warnings.push(
+        `Unknown voice preset '${voiceHintRaw.trim()}' for character '${charRaw.trim()}'; mapped to '${preset.name}'.`
+      );
+    }
+    const displayName = titleCaseName(charRaw);
+    const sp = {
+      id: key,
+      voiceProfileId: `vp_${key}_${preset.id}`,
+      name: displayName,
+      voiceId: preset.id,
+      baseVoice: preset.baseVoice,
+      style: preset.defaultStyle,
+      pitchRegister: "balanced",
+      speed: 1
+    };
+    speakerRegistry.set(key, sp);
+    return sp;
+  };
+  let currentTake = null;
+  const flushTake = () => {
+    if (!currentTake) return;
+    const text = currentTake.textParts.join(" ").replace(/\s+/g, " ").trim();
+    const charName = currentTake.character?.trim() || "Narrator";
+    const sp = registerSpeaker(charName, currentTake.voiceHint);
+    const takeId = sanitizeTakeId(currentTake.takeId, parsedLines.length + 1);
+    if (seenTakeIds.has(takeId)) {
+      errors.push(`Duplicate takeId '${takeId}' detected.`);
+    }
+    seenTakeIds.add(takeId);
+    if (!text) {
+      warnings.push(`Take '${takeId}' has empty dialogue text and was skipped.`);
+      currentTake = null;
+      return;
+    }
+    parsedLines.push({
+      id: `line-${parsedLines.length + 1}-${takeId}`,
+      type: "dialogue",
+      takeId,
+      speakerKey: sp.id,
+      text,
+      emotion: currentTake.direction || void 0,
+      direction: currentTake.direction || void 0
+    });
+    currentTake = null;
+  };
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      if (currentTake && currentTake.textParts.length > 0 && !currentTake.inTextBlock) {
+        flushTake();
+      }
+      continue;
+    }
+    const sceneMatch = trimmed.match(/^SCENE\s*:\s*(.+)$/i);
+    if (sceneMatch) {
+      flushTake();
+      sceneId = sanitizeTakeId(sceneMatch[1], 1).toLowerCase();
+      continue;
+    }
+    const moodMatch = trimmed.match(/^MOOD\s*:\s*(.+)$/i);
+    if (moodMatch) {
+      mood = moodMatch[1].trim();
+      continue;
+    }
+    const ambienceMatch = trimmed.match(/^AMBIENCE\s*:\s*(.+)$/i);
+    if (ambienceMatch) {
+      ambience = ambienceMatch[1].trim();
+      continue;
+    }
+    const pauseMatch = trimmed.match(/^(?:PAUSE|SILENCE)\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:s|sec|seconds)?$/i);
+    if (pauseMatch) {
+      flushTake();
+      const pauseSec = Math.max(0.2, Math.min(30, Number(pauseMatch[1]) || 1));
+      parsedLines.push({
+        id: `pause-${parsedLines.length + 1}`,
+        type: "pause",
+        speakerKey: "pause",
+        text: "",
+        pauseSeconds: pauseSec
+      });
+      continue;
+    }
+    const actionMatch = trimmed.match(/^ACTION\s*:\s*(.+)$/i);
+    if (actionMatch) {
+      flushTake();
+      parsedLines.push({
+        id: `action-${parsedLines.length + 1}`,
+        type: "action",
+        speakerKey: "action",
+        text: "",
+        actionText: actionMatch[1].trim()
+      });
+      continue;
+    }
+    const takeKeyMatch = trimmed.match(/^TAKE\s*:\s*(.+)$/i);
+    if (takeKeyMatch) {
+      flushTake();
+      currentTake = {
+        takeId: takeKeyMatch[1].trim(),
+        textParts: []
+      };
+      continue;
+    }
+    const charKeyMatch = trimmed.match(/^CHARACTER\s*:\s*(.+)$/i);
+    if (charKeyMatch) {
+      if (!currentTake) {
+        currentTake = {
+          takeId: `take_${parsedLines.length + 1}`,
+          textParts: []
+        };
+      }
+      const parenMatch = charKeyMatch[1].trim().match(/^(.+?)\s*\(([^)]+)\)$/);
+      if (parenMatch) {
+        currentTake.character = parenMatch[1].trim();
+        currentTake.voiceHint = parenMatch[2].trim();
+      } else {
+        currentTake.character = charKeyMatch[1].trim();
+      }
+      continue;
+    }
+    const voiceKeyMatch = trimmed.match(/^VOICE\s*:\s*(.+)$/i);
+    if (voiceKeyMatch) {
+      if (currentTake) currentTake.voiceHint = voiceKeyMatch[1].trim();
+      continue;
+    }
+    const emotionKeyMatch = trimmed.match(/^(?:EMOTION|DIRECTION|NOTE)\s*:\s*(.+)$/i);
+    if (emotionKeyMatch) {
+      if (currentTake) currentTake.direction = emotionKeyMatch[1].trim();
+      continue;
+    }
+    const textKeyMatch = trimmed.match(/^TEXT\s*:\s*(.*)$/i);
+    if (textKeyMatch) {
+      if (!currentTake) {
+        currentTake = {
+          takeId: `take_${parsedLines.length + 1}`,
+          textParts: []
+        };
+      }
+      currentTake.inTextBlock = true;
+      if (textKeyMatch[1].trim()) {
+        currentTake.textParts.push(textKeyMatch[1].trim());
+      }
+      continue;
+    }
+    const shMatch = trimmed.match(SHORTHAND_HEADER_REGEX);
+    if (shMatch) {
+      flushTake();
+      currentTake = {
+        takeId: shMatch[1].trim(),
+        character: shMatch[2].trim(),
+        voiceHint: shMatch[3]?.trim(),
+        direction: shMatch[4]?.trim(),
+        textParts: []
+      };
+      continue;
+    }
+    if (!currentTake) {
+      const colonSpeaker = trimmed.match(/^([A-Za-z\u0900-\u097F][A-Za-z0-9_\s]{0,24})\s*:\s*(.+)$/);
+      if (colonSpeaker) {
+        const sp = registerSpeaker(colonSpeaker[1].trim());
+        const takeId = `take_${String(parsedLines.length + 1).padStart(2, "0")}`;
+        seenTakeIds.add(takeId);
+        parsedLines.push({
+          id: `line-${parsedLines.length + 1}-${takeId}`,
+          type: "dialogue",
+          takeId,
+          speakerKey: sp.id,
+          text: colonSpeaker[2].trim()
+        });
+        continue;
+      }
+    }
+    if (currentTake) {
+      currentTake.textParts.push(trimmed);
+    } else {
+      const sp = registerSpeaker("Narrator");
+      const takeId = `take_${String(parsedLines.length + 1).padStart(2, "0")}`;
+      seenTakeIds.add(takeId);
+      parsedLines.push({
+        id: `line-${parsedLines.length + 1}-${takeId}`,
+        type: "dialogue",
+        takeId,
+        speakerKey: sp.id,
+        text: trimmed
+      });
+    }
+  }
+  flushTake();
+  const speakers = Array.from(speakerRegistry.values());
+  const voiceProfiles = speakers.map((sp) => ({
+    id: sp.voiceProfileId || `vp_${sp.id}_${sp.voiceId}`,
+    characterName: sp.name,
+    voiceId: sp.voiceId,
+    baseVoice: sp.baseVoice,
+    preferredProvider: sp.preferredProvider || "auto",
+    pitchRegister: sp.pitchRegister || "balanced",
+    speed: sp.speed || 1,
+    defaultStyle: sp.style
+  }));
+  const combinedSpeech = parsedLines.filter((l) => (l.type || "dialogue") === "dialogue").map((l) => l.text).join(" ");
+  const detectedLanguage = detectScriptLanguage(combinedSpeech);
+  const dialogueCount = parsedLines.filter((l) => (l.type || "dialogue") === "dialogue").length;
+  const pauseCount = parsedLines.filter((l) => l.type === "pause").length;
+  const actionCount = parsedLines.filter((l) => l.type === "action").length;
+  if (dialogueCount === 0) {
+    errors.push("No spoken dialogue takes were found in the pasted script.");
+  }
+  return {
+    sceneId,
+    mood,
+    ambience,
+    detectedLanguage,
+    speakers,
+    voiceProfiles,
+    dialogueLines: parsedLines,
+    dialogueCount,
+    pauseCount,
+    actionCount,
+    warnings,
+    errors,
+    pacingReport: analyzeDialoguePacing(parsedLines, speakers)
+  };
+}
+
+// src/server/ffmpegBinary.ts
+import { execFile } from "node:child_process";
+import fs2 from "node:fs";
+import { promisify } from "node:util";
+import ffmpegStaticPath from "ffmpeg-static";
+var execFileAsync = promisify(execFile);
+var cachedBinaryPath = null;
+var cachedBinarySource = null;
+function resolveFfmpegBinary() {
+  if (cachedBinaryPath && cachedBinarySource) {
+    return { path: cachedBinaryPath, source: cachedBinarySource };
+  }
+  const envPath = process.env.FFMPEG_PATH?.trim();
+  if (envPath && fs2.existsSync(envPath)) {
+    cachedBinaryPath = envPath;
+    cachedBinarySource = "env";
+    return { path: cachedBinaryPath, source: cachedBinarySource };
+  }
+  if (typeof ffmpegStaticPath === "string" && ffmpegStaticPath.length > 0 && fs2.existsSync(ffmpegStaticPath)) {
+    try {
+      fs2.chmodSync(ffmpegStaticPath, 493);
+    } catch {
+    }
+    cachedBinaryPath = ffmpegStaticPath;
+    cachedBinarySource = "ffmpeg-static";
+    return { path: cachedBinaryPath, source: cachedBinarySource };
+  }
+  cachedBinaryPath = "ffmpeg";
+  cachedBinarySource = "system-path";
+  return { path: cachedBinaryPath, source: cachedBinarySource };
+}
+async function runFfmpegCommand(args, timeoutMs = 25e3) {
+  const { path: binPath } = resolveFfmpegBinary();
+  return execFileAsync(binPath, args, { timeout: timeoutMs });
+}
+function checkFfmpegAvailable() {
+  const resolved = resolveFfmpegBinary();
+  if (resolved.source === "env" || resolved.source === "ffmpeg-static") {
+    return { available: true, ...resolved };
+  }
+  const candidates = ["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/bin/ffmpeg"];
+  const existsInSystem = candidates.some((c) => fs2.existsSync(c));
+  return {
+    available: existsInSystem,
+    ...resolved
+  };
+}
+function createAsyncConcurrencyLimiter(maxConcurrent = 2) {
+  let active = 0;
+  const queue = [];
+  return async function runWithLimit(fn) {
+    if (active >= maxConcurrent) {
+      await new Promise((resolve) => queue.push(resolve));
+    }
+    active += 1;
+    try {
+      return await fn();
+    } finally {
+      active -= 1;
+      const next = queue.shift();
+      if (next) next();
+    }
+  };
+}
+
+// src/server/geminiKeyPool.ts
+import { GoogleGenAI } from "@google/genai";
+var PLACEHOLDER_KEYS = /* @__PURE__ */ new Set([
+  "MY_GEMINI_API_KEY",
+  "YOUR_GEMINI_API_KEY",
+  "GEMINI_API_KEY",
+  "CHANGE_ME",
+  "REPLACE_ME"
+]);
+var clientCache = /* @__PURE__ */ new Map();
+var roundRobinCursor = 0;
+function isValidKeyCandidate(raw) {
+  if (!raw) return false;
+  const trimmed = raw.trim().replace(/^["']|["']$/g, "").trim();
+  if (!trimmed || trimmed.length < 8) return false;
+  if (PLACEHOLDER_KEYS.has(trimmed.toUpperCase())) return false;
+  return true;
+}
+function parseGeminiApiKeys(env = process.env) {
+  const keys = [];
+  const seen = /* @__PURE__ */ new Set();
+  const pushKey = (candidate) => {
+    if (!isValidKeyCandidate(candidate)) return;
+    const clean = candidate.trim().replace(/^["']|["']$/g, "").trim();
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      keys.push(clean);
+    }
+  };
+  pushKey(env.GEMINI_API_KEY);
+  if (env.GEMINI_API_KEYS) {
+    for (const part of env.GEMINI_API_KEYS.split(/[,;\s]+/)) {
+      pushKey(part);
+    }
+  }
+  for (let i = 1; i <= 20; i += 1) {
+    pushKey(env[`GEMINI_API_KEY_${i}`]);
+  }
+  pushKey(env.API_KEY);
+  return keys;
+}
+function getGeminiApiKeys() {
+  return parseGeminiApiKeys(process.env);
+}
+function getGeminiClientForKey(apiKey) {
+  const existing = clientCache.get(apiKey);
+  if (existing) return existing;
+  const client = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      apiVersion: "v1beta",
+      headers: {
+        "User-Agent": "aistudio-build"
+      }
+    }
+  });
+  clientCache.set(apiKey, client);
+  return client;
+}
+function getOrderedGeminiPool(advanceCursor = true) {
+  const keys = getGeminiApiKeys();
+  if (keys.length === 0) return [];
+  const startOffset = roundRobinCursor % keys.length;
+  if (advanceCursor && keys.length > 1) {
+    roundRobinCursor = (roundRobinCursor + 1) % keys.length;
+  }
+  const ordered = [];
+  for (let offset = 0; offset < keys.length; offset += 1) {
+    const keyIndex = (startOffset + offset) % keys.length;
+    ordered.push({
+      keyIndex,
+      client: getGeminiClientForKey(keys[keyIndex]),
+      cooldownPrefix: `key#${keyIndex}`
+    });
+  }
+  return ordered;
+}
+function isInvalidApiKeyError(err) {
+  const obj = err;
+  const msg = String(obj?.message || "").toUpperCase();
+  const status = obj?.status ?? obj?.code;
+  return status === 403 || msg.includes("API_KEY_INVALID") || msg.includes("PERMISSION_DENIED") || msg.includes("API KEY NOT VALID");
+}
+
 // src/server/keylessTts.ts
-import { execFile as execFile2 } from "node:child_process";
-import fs3 from "node:fs/promises";
+import fs4 from "node:fs/promises";
 import os2 from "node:os";
 import path3 from "node:path";
-import { promisify as promisify2 } from "node:util";
+import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 
 // src/server/wavAudio.ts
-import { execFile } from "node:child_process";
-import fs2 from "node:fs/promises";
+import fs3 from "node:fs/promises";
 import os from "node:os";
 import path2 from "node:path";
-import { promisify } from "node:util";
-var execFileAsync = promisify(execFile);
 function parseWavBuffer(buffer) {
   if (buffer.length < 44 || buffer.toString("ascii", 0, 4) !== "RIFF") {
     const sampleCount2 = Math.floor(buffer.length / 2);
@@ -1796,6 +2348,68 @@ function stitchWavBuffers(wavBuffers, gapMs = 160, targetRate = 48e3, targetChan
   const waveformPeaks = extractWaveformPeaks(normalized, 1, 120);
   return { wavBuffer, durationMs, offsetsMs, speechEnvelope, waveformPeaks };
 }
+function stitchSceneTimelineWav(items, targetRate = 48e3, targetChannels = 1, adjacentTurnGapMs = 130) {
+  const defaultGapSamples = Math.max(0, Math.round(adjacentTurnGapMs / 1e3 * targetRate));
+  const prepared = [];
+  const offsets = [];
+  let totalSamples = 0;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const nextItem = items[i + 1];
+    if (item.type === "silence") {
+      const pauseSamples = Math.max(1, Math.round(Math.max(50, item.durationMs) / 1e3 * targetRate));
+      const startMs = Math.round(totalSamples / targetRate * 1e3);
+      totalSamples += pauseSamples;
+      const endMs = Math.round(totalSamples / targetRate * 1e3);
+      offsets.push({
+        type: "silence",
+        startMs,
+        endMs,
+        durationMs: endMs - startMs
+      });
+      prepared.push({ type: "silence", samples: pauseSamples });
+    } else {
+      const parsed = parseWavBuffer(item.wavBuffer);
+      let mono = toMonoPcm(parsed.pcm, parsed.channels);
+      mono = trimSilenceMono(mono, parsed.sampleRate, -44, 40);
+      if (parsed.sampleRate !== targetRate) {
+        mono = resampleMonoPcm(mono, parsed.sampleRate, targetRate);
+      }
+      const startMs = Math.round(totalSamples / targetRate * 1e3);
+      totalSamples += mono.length;
+      const endMs = Math.round(totalSamples / targetRate * 1e3);
+      offsets.push({
+        type: "audio",
+        takeId: item.takeId,
+        startMs,
+        endMs,
+        durationMs: endMs - startMs
+      });
+      prepared.push({ type: "audio", mono, takeId: item.takeId });
+      if (nextItem && nextItem.type === "audio" && defaultGapSamples > 0) {
+        totalSamples += defaultGapSamples;
+        prepared.push({ type: "silence", samples: defaultGapSamples });
+      }
+    }
+  }
+  const combinedMono = new Int16Array(totalSamples);
+  let cursor = 0;
+  for (const part of prepared) {
+    if (part.type === "audio") {
+      combinedMono.set(part.mono, cursor);
+      cursor += part.mono.length;
+    } else {
+      cursor += part.samples;
+    }
+  }
+  const normalized = normalizeMonoPcm(combinedMono);
+  const finalPcm = toChannelCount(normalized, targetChannels);
+  const wavBuffer = encodeWavBuffer(finalPcm, targetRate, targetChannels);
+  const durationMs = Math.round(normalized.length / targetRate * 1e3);
+  const speechEnvelope = extractSpeechEnvelope(normalized, targetRate, 1, 25);
+  const waveformPeaks = extractWaveformPeaks(normalized, 1, 120);
+  return { wavBuffer, durationMs, offsets, speechEnvelope, waveformPeaks };
+}
 function getAudioMimeType(format) {
   switch (format) {
     case "mp3":
@@ -1812,11 +2426,11 @@ async function transcodeWavToFormat(wavBuffer, format, bitrateKbps = 192) {
   if (format === "wav") {
     return { buffer: wavBuffer, mimeType: "audio/wav", actualFormat: "wav" };
   }
-  const tmpDir = await fs2.mkdtemp(path2.join(os.tmpdir(), "svara-encode-"));
+  const tmpDir = await fs3.mkdtemp(path2.join(os.tmpdir(), "svara-encode-"));
   const inPath = path2.join(tmpDir, "input.wav");
   const outPath = path2.join(tmpDir, `output.${format}`);
   try {
-    await fs2.writeFile(inPath, wavBuffer);
+    await fs3.writeFile(inPath, wavBuffer);
     const args = ["-y", "-i", inPath];
     if (format === "mp3") {
       args.push("-c:a", "libmp3lame", "-b:a", `${bitrateKbps}k`);
@@ -1826,21 +2440,40 @@ async function transcodeWavToFormat(wavBuffer, format, bitrateKbps = 192) {
       args.push("-c:a", "flac");
     }
     args.push(outPath);
-    await execFileAsync("ffmpeg", args, { timeout: 25e3 });
-    const outBuffer = await fs2.readFile(outPath);
+    await runFfmpegCommand(args, 25e3);
+    const outBuffer = await fs3.readFile(outPath);
     return {
       buffer: outBuffer,
       mimeType: getAudioMimeType(format),
       actualFormat: format
     };
   } finally {
-    await fs2.rm(tmpDir, { recursive: true, force: true }).catch(() => {
+    await fs3.rm(tmpDir, { recursive: true, force: true }).catch(() => {
     });
   }
 }
 
 // src/server/keylessTts.ts
-var execFileAsync2 = promisify2(execFile2);
+var keylessNetLimiter = createAsyncConcurrencyLimiter(2);
+async function fetchWithTransientRetry(url, init, attempts = 2) {
+  let lastErr;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      const res = await fetch(url, init);
+      if ((res.status === 429 || res.status >= 500) && i < attempts - 1) {
+        await new Promise((r) => setTimeout(r, 350 * (i + 1)));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (i < attempts - 1) {
+        await new Promise((r) => setTimeout(r, 350 * (i + 1)));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("Keyless TTS network request failed.");
+}
 var DEVANAGARI_CHAR = /[\u0900-\u097F]/;
 var DEVANAGARI_GLOBAL = /[\u0900-\u097F]/g;
 function stripTagsForKeylessTts(text) {
@@ -1979,12 +2612,63 @@ function resolveKeylessVoiceProfile(params) {
     speedMultiplier: mapped?.speedMultiplier ?? 1
   };
 }
+var PERSONA_EDGE_MAP = {
+  ethan: { enVoice: "en-US-ChristopherNeural", hiVoice: "hi-IN-MadhurNeural", pitchPercent: -2 },
+  marcus: { enVoice: "en-US-EricNeural", hiVoice: "hi-IN-MadhurNeural", pitchPercent: -6 },
+  julian: { enVoice: "en-US-RogerNeural", hiVoice: "hi-IN-MadhurNeural", pitchPercent: -4 },
+  devon: { enVoice: "en-US-GuyNeural", hiVoice: "hi-IN-MadhurNeural", pitchPercent: 0, ratePercent: 5 },
+  noah: { enVoice: "en-US-SteffanNeural", hiVoice: "hi-IN-MadhurNeural", pitchPercent: 2, ratePercent: 4 },
+  arthur: { enVoice: "en-GB-RyanNeural", hiVoice: "hi-IN-MadhurNeural", pitchPercent: -3 },
+  clara: { enVoice: "en-GB-SoniaNeural", hiVoice: "hi-IN-SwaraNeural", pitchPercent: 0 },
+  elena: { enVoice: "en-US-AriaNeural", hiVoice: "hi-IN-SwaraNeural", pitchPercent: -1 },
+  maya: { enVoice: "en-US-JennyNeural", hiVoice: "hi-IN-SwaraNeural", pitchPercent: 2 },
+  riya: { enVoice: "en-IN-NeerjaExpressiveNeural", hiVoice: "hi-IN-SwaraNeural", pitchPercent: 4 },
+  ananya: { enVoice: "en-IN-NeerjaNeural", hiVoice: "hi-IN-SwaraNeural", pitchPercent: 1 },
+  meera: { enVoice: "en-IN-NeerjaNeural", hiVoice: "hi-IN-SwaraNeural", pitchPercent: -4 },
+  aarav: { enVoice: "en-IN-PrabhatNeural", hiVoice: "hi-IN-MadhurNeural", pitchPercent: 0 },
+  vikram: { enVoice: "en-IN-PrabhatNeural", hiVoice: "hi-IN-MadhurNeural", pitchPercent: 4, ratePercent: 4 },
+  kabir: { enVoice: "en-IN-PrabhatNeural", hiVoice: "hi-IN-MadhurNeural", pitchPercent: -4 },
+  rohan: { enVoice: "en-IN-PrabhatNeural", hiVoice: "hi-IN-MadhurNeural", pitchPercent: -8 }
+};
+function resolveEdgeVoiceProfile(params) {
+  const preset = VOICE_PRESETS.find((v) => v.id === params.voiceId) ?? VOICE_PRESETS.find((v) => v.baseVoice === params.voiceName);
+  const hasDevanagari = Boolean(params.text && DEVANAGARI_CHAR.test(params.text));
+  const useHindiVoice = params.language === "hi" || hasDevanagari;
+  const mapped = preset ? PERSONA_EDGE_MAP[preset.id] : void 0;
+  let edgeVoice;
+  if (mapped) {
+    edgeVoice = useHindiVoice ? mapped.hiVoice : mapped.enVoice;
+  } else {
+    const isFemale = preset?.gender === "Female" || params.voiceName === "Kore" || params.voiceName === "Zephyr";
+    if (useHindiVoice) {
+      edgeVoice = isFemale ? "hi-IN-SwaraNeural" : "hi-IN-MadhurNeural";
+    } else if (params.language === "bilingual") {
+      edgeVoice = isFemale ? "en-IN-NeerjaNeural" : "en-IN-PrabhatNeural";
+    } else {
+      edgeVoice = isFemale ? "en-US-JennyNeural" : "en-US-ChristopherNeural";
+    }
+  }
+  let pitchPercent = mapped?.pitchPercent ?? 0;
+  if (params.pitchRegister === "deep") pitchPercent -= 6;
+  else if (params.pitchRegister === "bright") pitchPercent += 6;
+  pitchPercent = Math.max(-18, Math.min(18, pitchPercent));
+  const localeMatch = edgeVoice.match(/^[a-z]{2,3}-[A-Z]{2}/);
+  return {
+    edgeVoice,
+    locale: localeMatch ? localeMatch[0] : "en-US",
+    pitchPercent,
+    ratePercent: mapped?.ratePercent ?? 0
+  };
+}
+function escapeXmlForSsml(raw) {
+  return raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+}
 async function decodeMp3ToMonoWav(mp3Buffer, options = {}) {
-  const tmpDir = await fs3.mkdtemp(path3.join(os2.tmpdir(), "svara-keyless-"));
+  const tmpDir = await fs4.mkdtemp(path3.join(os2.tmpdir(), "svara-keyless-"));
   const inPath = path3.join(tmpDir, "chunk.mp3");
   const outPath = path3.join(tmpDir, "chunk.wav");
   try {
-    await fs3.writeFile(inPath, mp3Buffer);
+    await fs4.writeFile(inPath, mp3Buffer);
     const pitch = Math.max(0.78, Math.min(1.22, options.pitchFactor ?? 1));
     const speed = clampSpeed(options.speed ?? 1);
     const atempoVal = Math.max(0.55, Math.min(1.85, speed / pitch));
@@ -2000,12 +2684,85 @@ async function decodeMp3ToMonoWav(mp3Buffer, options = {}) {
       args.push("-af", filters.join(","));
     }
     args.push("-ar", "24000", "-ac", "1", "-f", "wav", outPath);
-    await execFileAsync2("ffmpeg", args, { timeout: 2e4 });
-    return await fs3.readFile(outPath);
+    await runFfmpegCommand(args, 2e4);
+    return await fs4.readFile(outPath);
   } finally {
-    await fs3.rm(tmpDir, { recursive: true, force: true }).catch(() => {
+    await fs4.rm(tmpDir, { recursive: true, force: true }).catch(() => {
     });
   }
+}
+async function synthesizeKeylessEdgeNeuralTts(params) {
+  const cleaned = stripTagsForKeylessTts(params.text);
+  if (!cleaned) {
+    throw new Error("No speakable text after stripping tags.");
+  }
+  const profile = resolveEdgeVoiceProfile({
+    voiceId: params.voiceId,
+    voiceName: params.voiceName,
+    language: params.language,
+    pitchRegister: params.pitchRegister,
+    text: cleaned
+  });
+  const chunks = cleaned.length <= 650 ? [cleaned] : splitTextForKeylessChunks(cleaned, params.language || "bilingual", 600).map((c) => c.text);
+  const speedVal = clampSpeed(params.speed ?? 1);
+  const totalRatePct = Math.max(
+    -35,
+    Math.min(45, Math.round((speedVal - 1) * 100) + profile.ratePercent)
+  );
+  const rateAttr = `${totalRatePct >= 0 ? "+" : ""}${totalRatePct}%`;
+  const pitchAttr = `${profile.pitchPercent >= 0 ? "+" : ""}${profile.pitchPercent}%`;
+  const chunkWavs = [];
+  for (const chunkText of chunks) {
+    const mp3Buffer = await keylessNetLimiter(async () => {
+      let lastErr;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const tts = new MsEdgeTTS({
+          connectionTimeoutMs: 1e4,
+          synthesisTimeoutMs: 25e3
+        });
+        try {
+          await tts.setMetadata(
+            profile.edgeVoice,
+            OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3,
+            { voiceLocale: profile.locale }
+          );
+          const { audioStream } = tts.toStream(escapeXmlForSsml(chunkText), {
+            rate: rateAttr,
+            pitch: pitchAttr
+          });
+          const bufs = [];
+          for await (const part of audioStream) {
+            bufs.push(Buffer.isBuffer(part) ? part : Buffer.from(part));
+          }
+          const combined = Buffer.concat(bufs);
+          if (combined.length < 128) {
+            const err = new Error("Edge Neural TTS returned empty audio stream.");
+            err.status = 502;
+            throw err;
+          }
+          return combined;
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 250));
+            continue;
+          }
+        } finally {
+          try {
+            tts.close();
+          } catch {
+          }
+        }
+      }
+      throw lastErr instanceof Error ? lastErr : new Error("Edge Neural TTS failed.");
+    });
+    const wav = await decodeMp3ToMonoWav(mp3Buffer, { pitchFactor: 1, speed: 1 });
+    chunkWavs.push(wav);
+  }
+  if (chunkWavs.length === 1) {
+    return chunkWavs[0];
+  }
+  return stitchWavBuffers(chunkWavs, 85, 24e3, 1).wavBuffer;
 }
 async function synthesizeKeylessNeuralTts(params) {
   const lang = params.language || "en";
@@ -2025,15 +2782,17 @@ async function synthesizeKeylessNeuralTts(params) {
   if (params.pitchRegister === "deep") subtlePitch = 0.93;
   else if (params.pitchRegister === "bright") subtlePitch = 1.07;
   for (const chunk of chunks) {
-    const res = await fetch("https://tiktok-tts.weilnet.workers.dev/api/generation", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        text: chunk.text,
-        voice: profile.tiktokVoice
-      }),
-      signal: AbortSignal.timeout(12e3)
-    });
+    const res = await keylessNetLimiter(
+      () => fetchWithTransientRetry("https://tiktok-tts.weilnet.workers.dev/api/generation", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: chunk.text,
+          voice: profile.tiktokVoice
+        }),
+        signal: AbortSignal.timeout(12e3)
+      })
+    );
     if (!res.ok) {
       const err = new Error(`Keyless neural TTS failed (${res.status}).`);
       err.status = res.status;
@@ -2071,13 +2830,15 @@ async function synthesizeKeylessGoogleTts(params) {
     const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(
       tl
     )}&q=${encodeURIComponent(chunk.text)}`;
-    const res = await fetch(url, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        Referer: "https://translate.google.com/"
-      },
-      signal: AbortSignal.timeout(12e3)
-    });
+    const res = await keylessNetLimiter(
+      () => fetchWithTransientRetry(url, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+          Referer: "https://translate.google.com/"
+        },
+        signal: AbortSignal.timeout(12e3)
+      })
+    );
     if (!res.ok) {
       const err = new Error(`Keyless Google TTS failed (${res.status}).`);
       err.status = res.status;
@@ -2359,26 +3120,30 @@ function mapApiError(error) {
 }
 
 // src/server/ttsService.ts
+var providerCallLimiter = createAsyncConcurrencyLimiter(2);
+function sanitizeDownloadFilename(name) {
+  return name.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "svara-clip.wav";
+}
+function getProviderFamily(modelUsed) {
+  if (modelUsed.startsWith("keyless:edge")) return "keyless:edge";
+  if (modelUsed.startsWith("keyless:neural")) return "keyless:neural";
+  if (modelUsed.startsWith("keyless:")) return "keyless:google";
+  if (modelUsed.startsWith("openai:")) return "openai";
+  if (modelUsed.startsWith("elevenlabs:")) return "elevenlabs";
+  return "gemini";
+}
 function getGeminiClientOptional() {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+  const keys = getGeminiApiKeys();
+  if (keys.length === 0) {
     return null;
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      apiVersion: "v1beta",
-      headers: {
-        "User-Agent": "aistudio-build"
-      }
-    }
-  });
+  return getGeminiClientForKey(keys[0]);
 }
 function getGeminiClient() {
   const client = getGeminiClientOptional();
   if (!client) {
     throw new Error(
-      "GEMINI_API_KEY is not configured. Please add your API key in Settings > Secrets."
+      "GEMINI_API_KEY is not configured. Please add GEMINI_API_KEY (or GEMINI_API_KEYS) in Settings > Secrets."
     );
   }
   return client;
@@ -2409,10 +3174,10 @@ var GEMINI_EXPRESSIVE_CHAIN = [
   "gemini-2.5-flash-preview-tts",
   "gemini-2.5-pro-preview-tts"
 ];
-var KEYLESS_CHAIN = ["keyless:neural-tts", "keyless:google-tts"];
+var KEYLESS_CHAIN = ["keyless:edge-neural", "keyless:neural-tts", "keyless:google-tts"];
 function buildCandidateChain(preferredModel, modelTier, hasGemini) {
   if (modelTier === "keyless") {
-    return preferredModel === "keyless:google-tts" ? ["keyless:google-tts"] : [...KEYLESS_CHAIN];
+    return [...KEYLESS_CHAIN];
   }
   const ordered = [];
   if (hasGemini) {
@@ -2570,13 +3335,86 @@ async function synthesizeSingleChunkAcrossProviders(params) {
       return { buffer: cached.buffer, actualModel: cached.actualModel };
     }
   }
-  const candidates = buildCandidateChain(params.preferredModel, params.modelTier, Boolean(params.ai));
+  const orderedPool = getOrderedGeminiPool(true);
+  const hasGemini = orderedPool.length > 0 || Boolean(params.ai);
+  const candidates = buildCandidateChain(params.preferredModel, params.modelTier, hasGemini);
   const attemptedModels = [];
   let sawQuota = false;
   let maxRetryAfter = 0;
   let lastNonQuotaError = null;
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
+    const isGeminiCandidate = !candidate.startsWith("keyless:") && !candidate.startsWith("openai:") && !candidate.startsWith("elevenlabs:");
+    if (isGeminiCandidate) {
+      const poolToTry = orderedPool.length > 0 ? orderedPool : params.ai ? [{ keyIndex: 0, client: params.ai, cooldownPrefix: "key#0" }] : [];
+      if (poolToTry.length === 0) {
+        continue;
+      }
+      let modelUnsupported = false;
+      for (let k = 0; k < poolToTry.length; k += 1) {
+        const entry = poolToTry[k];
+        const cooldownKey = `${entry.cooldownPrefix}:${candidate}`;
+        const keyInvalidCooldown = `${entry.cooldownPrefix}:invalid`;
+        if (isModelOnCooldown(keyInvalidCooldown)) {
+          continue;
+        }
+        if (isModelOnCooldown(cooldownKey)) {
+          attemptedModels.push(candidate);
+          sawQuota = true;
+          maxRetryAfter = Math.max(maxRetryAfter, getModelCooldownRemainingSec(cooldownKey));
+          continue;
+        }
+        attemptedModels.push(candidate);
+        try {
+          const buffer = await providerCallLimiter(
+            () => callGeminiSingleTtsModel({
+              ai: entry.client,
+              model: candidate,
+              text: params.text,
+              voiceName: params.voiceName,
+              styleInstruction: params.styleInstruction,
+              seed: params.seed
+            })
+          );
+          if (params.useChunkCache) {
+            const key = makeChunkCacheKey(params);
+            saveChunkToCache(key, buffer, candidate);
+          }
+          return { buffer, actualModel: candidate };
+        } catch (err) {
+          if (isQuotaOrRateError(err)) {
+            sawQuota = true;
+            const retrySec = extractRetryAfterSeconds(err);
+            maxRetryAfter = Math.max(maxRetryAfter, retrySec);
+            markModelCooldown(cooldownKey, retrySec);
+            continue;
+          }
+          if (isInvalidApiKeyError(err)) {
+            lastNonQuotaError = err;
+            markModelCooldown(keyInvalidCooldown, 3600);
+            continue;
+          }
+          if (isModelNotFoundOrUnsupported(err)) {
+            lastNonQuotaError = err;
+            modelUnsupported = true;
+            break;
+          }
+          lastNonQuotaError = err;
+          const errStatus = err?.status;
+          if (i < candidates.length - 1 && (errStatus === 400 || errStatus === 502 || errStatus === 503)) {
+            break;
+          }
+          if (k < poolToTry.length - 1) {
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (modelUnsupported) {
+        continue;
+      }
+      continue;
+    }
     if (isModelOnCooldown(candidate)) {
       attemptedModels.push(candidate);
       sawQuota = true;
@@ -2585,49 +3423,54 @@ async function synthesizeSingleChunkAcrossProviders(params) {
     }
     attemptedModels.push(candidate);
     try {
-      let buffer;
-      if (candidate === "keyless:neural-tts") {
-        buffer = await synthesizeKeylessNeuralTts({
-          text: params.text,
-          voiceId: params.voiceId,
-          voiceName: params.voiceName,
-          language: params.language,
-          pitchRegister: params.pitchRegister,
-          speed: params.speed
-        });
-      } else if (candidate === "keyless:google-tts") {
-        buffer = await synthesizeKeylessGoogleTts({
-          text: params.text,
-          voiceId: params.voiceId,
-          voiceName: params.voiceName,
-          language: params.language,
-          pitchRegister: params.pitchRegister,
-          speed: params.speed
-        });
-      } else if (candidate === "openai:gpt-4o-mini-tts") {
-        buffer = await callOpenAiTts({
-          text: params.text,
-          voiceName: params.voiceName,
-          styleInstruction: params.styleInstruction
-        });
-      } else if (candidate === "elevenlabs:eleven_multilingual_v2") {
-        buffer = await callElevenLabsTts({
-          text: params.text,
-          voiceName: params.voiceName
-        });
-      } else {
-        if (!params.ai) {
-          continue;
+      const buffer = await providerCallLimiter(async () => {
+        if (candidate === "keyless:edge-neural") {
+          return synthesizeKeylessEdgeNeuralTts({
+            text: params.text,
+            voiceId: params.voiceId,
+            voiceName: params.voiceName,
+            language: params.language,
+            pitchRegister: params.pitchRegister,
+            speed: params.speed
+          });
         }
-        buffer = await callGeminiSingleTtsModel({
-          ai: params.ai,
-          model: candidate,
-          text: params.text,
-          voiceName: params.voiceName,
-          styleInstruction: params.styleInstruction,
-          seed: params.seed
-        });
-      }
+        if (candidate === "keyless:neural-tts") {
+          return synthesizeKeylessNeuralTts({
+            text: params.text,
+            voiceId: params.voiceId,
+            voiceName: params.voiceName,
+            language: params.language,
+            pitchRegister: params.pitchRegister,
+            speed: params.speed
+          });
+        }
+        if (candidate === "keyless:google-tts") {
+          return synthesizeKeylessGoogleTts({
+            text: params.text,
+            voiceId: params.voiceId,
+            voiceName: params.voiceName,
+            language: params.language,
+            pitchRegister: params.pitchRegister,
+            speed: params.speed
+          });
+        }
+        if (candidate === "openai:gpt-4o-mini-tts") {
+          return callOpenAiTts({
+            text: params.text,
+            voiceName: params.voiceName,
+            styleInstruction: params.styleInstruction
+          });
+        }
+        if (candidate === "elevenlabs:eleven_multilingual_v2") {
+          return callElevenLabsTts({
+            text: params.text,
+            voiceName: params.voiceName
+          });
+        }
+        const noAiErr = new Error("Unknown TTS provider candidate");
+        noAiErr.status = 503;
+        throw noAiErr;
+      });
       if (params.useChunkCache) {
         const key = makeChunkCacheKey(params);
         saveChunkToCache(key, buffer, candidate);
@@ -2671,37 +3514,55 @@ async function generateTextWithFallback(params) {
   const models = [params.primaryModel, params.fallbackModel || "gemini-2.5-flash"].filter(
     (m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx
   );
+  const orderedPool = getOrderedGeminiPool(true);
+  const poolToTry = orderedPool.length > 0 ? orderedPool : [{ keyIndex: 0, client: params.ai, cooldownPrefix: "key#0" }];
   const attemptedModels = [];
   let sawQuota = false;
   let maxRetryAfter = 0;
   let lastError;
   for (const model of models) {
-    if (isModelOnCooldown(model)) {
-      attemptedModels.push(model);
-      sawQuota = true;
-      maxRetryAfter = Math.max(maxRetryAfter, getModelCooldownRemainingSec(model));
-      continue;
-    }
-    attemptedModels.push(model);
-    try {
-      return await params.ai.models.generateContent({
-        model,
-        contents: params.contents,
-        config: params.config
-      });
-    } catch (err) {
-      if (isQuotaOrRateError(err)) {
+    for (let k = 0; k < poolToTry.length; k += 1) {
+      const entry = poolToTry[k];
+      const cooldownKey = `${entry.cooldownPrefix}:${model}`;
+      const keyInvalidCooldown = `${entry.cooldownPrefix}:invalid`;
+      if (isModelOnCooldown(keyInvalidCooldown)) {
+        continue;
+      }
+      if (isModelOnCooldown(cooldownKey)) {
+        attemptedModels.push(model);
         sawQuota = true;
-        const retrySec = extractRetryAfterSeconds(err);
-        maxRetryAfter = Math.max(maxRetryAfter, retrySec);
-        markModelCooldown(model, retrySec);
+        maxRetryAfter = Math.max(maxRetryAfter, getModelCooldownRemainingSec(cooldownKey));
         continue;
       }
-      lastError = err;
-      if (isModelNotFoundOrUnsupported(err)) {
-        continue;
+      attemptedModels.push(model);
+      try {
+        return await entry.client.models.generateContent({
+          model,
+          contents: params.contents,
+          config: params.config
+        });
+      } catch (err) {
+        if (isQuotaOrRateError(err)) {
+          sawQuota = true;
+          const retrySec = extractRetryAfterSeconds(err);
+          maxRetryAfter = Math.max(maxRetryAfter, retrySec);
+          markModelCooldown(cooldownKey, retrySec);
+          continue;
+        }
+        if (isInvalidApiKeyError(err)) {
+          lastError = err;
+          markModelCooldown(keyInvalidCooldown, 3600);
+          continue;
+        }
+        lastError = err;
+        if (isModelNotFoundOrUnsupported(err)) {
+          break;
+        }
+        if (k < poolToTry.length - 1) {
+          continue;
+        }
+        throw err;
       }
-      throw err;
     }
   }
   if (sawQuota) {
@@ -2744,217 +3605,518 @@ async function synthesizeSpeech(payload) {
   });
   const ai = getGeminiClientOptional();
   const appliedPronunciations = /* @__PURE__ */ new Set();
-  let rawMasterWav = null;
+  let rawMasterWav;
   let displayTextForCaptions = "";
   let segmentsMeta;
+  let stemsMeta;
   let alignedWordsFromSegments;
   let segmentTimingConfidence;
-  let stemsMeta;
+  let multiTakesMeta;
+  let multiTimelineManifest;
+  let multiPacingReport;
+  let multiDialogueMasterMeta;
+  let multiSceneMasterMeta;
+  let resolvedSceneId = payload.sceneId?.trim() || "scene_01";
+  let resolvedOutputMode = payload.outputMode || "both";
   if (mode === "multi") {
-    const nonEmptyLines = (payload.dialogueLines ?? []).filter((l) => l.text.trim().length > 0);
+    let rawLines = [...payload.dialogueLines ?? []];
+    let sceneMood;
+    let sceneAmbience;
     const speakerMap = /* @__PURE__ */ new Map();
+    if (payload.formattedScript && payload.formattedScript.trim().length > 0) {
+      const parsedScript = parseScreenplayScript(payload.formattedScript);
+      if (parsedScript.errors.length > 0) {
+        throw new InputValidationError(parsedScript.errors.join(" "));
+      }
+      resolvedSceneId = payload.sceneId?.trim() || parsedScript.sceneId || "scene_01";
+      sceneMood = parsedScript.mood;
+      sceneAmbience = parsedScript.ambience;
+      rawLines = parsedScript.dialogueLines;
+      for (const sp of parsedScript.speakers) {
+        const key = sp.id || sp.name.toLowerCase();
+        speakerMap.set(key, sp);
+      }
+    }
     if (payload.speakerList?.length) {
       payload.speakerList.forEach((sp, idx) => {
         const key = sp.id || String.fromCharCode(65 + idx);
-        speakerMap.set(key, sp);
+        const prev = speakerMap.get(key);
+        speakerMap.set(key, prev ? { ...prev, ...sp, id: key } : { ...sp, id: key });
       });
     } else if (payload.speakers) {
       Object.entries(payload.speakers).forEach(([k, sp]) => {
-        speakerMap.set(k, sp);
+        if (!sp) return;
+        const prev = speakerMap.get(k);
+        speakerMap.set(k, prev ? { ...prev, ...sp, id: k } : { ...sp, id: k });
       });
     }
-    const activeSpeakerKeys = Array.from(new Set(nonEmptyLines.map((l) => l.speakerKey)));
-    const useNativeDual = activeSpeakerKeys.length <= 2 && !payload.separateStems;
-    displayTextForCaptions = nonEmptyLines.map((l) => `${speakerMap.get(l.speakerKey)?.name || l.speakerKey}: ${stripInlinePerformanceTags(l.text)}`).join(" ");
-    if (useNativeDual) {
-      const keyA = activeSpeakerKeys[0] || "A";
-      const keyB = activeSpeakerKeys[1] || (keyA === "A" ? "B" : "A");
-      const spA = speakerMap.get(keyA) || {
-        name: "Vikram",
+    const profileById = /* @__PURE__ */ new Map();
+    for (const vp of payload.voiceProfiles ?? []) {
+      profileById.set(vp.id, vp);
+    }
+    const seenTakeIds = /* @__PURE__ */ new Set();
+    const dialogueOnlyLines = rawLines.filter(
+      (l) => (l.type || "dialogue") === "dialogue" && l.text.trim().length > 0
+    );
+    if (dialogueOnlyLines.length === 0) {
+      throw new InputValidationError(
+        "Enter at least one non-empty dialogue turn before synthesizing multi-speaker audio."
+      );
+    }
+    for (const line of dialogueOnlyLines) {
+      if (line.takeId?.trim()) {
+        const cleanTake = line.takeId.trim();
+        if (seenTakeIds.has(cleanTake)) {
+          throw new InputValidationError(`Duplicate takeId '${cleanTake}' in screenplay.`);
+        }
+        seenTakeIds.add(cleanTake);
+      }
+    }
+    const activeSpeakers = Array.from(speakerMap.values());
+    multiPacingReport = analyzeDialoguePacing(rawLines, activeSpeakers);
+    displayTextForCaptions = dialogueOnlyLines.map((l) => `${speakerMap.get(l.speakerKey)?.name || l.speakerKey}: ${stripInlinePerformanceTags(l.text)}`).join(" ");
+    const voiceProfilesMap = /* @__PURE__ */ new Map();
+    for (const [key, sp] of speakerMap.entries()) {
+      const explicitProfile = sp.voiceProfileId ? profileById.get(sp.voiceProfileId) : void 0;
+      const preset = VOICE_PRESETS.find((v) => v.id === (explicitProfile?.voiceId || sp.voiceId)) ?? VOICE_PRESETS[0];
+      voiceProfilesMap.set(key, {
+        id: explicitProfile?.id || sp.voiceProfileId || `vp_${key}_${preset.id}`,
+        characterName: sp.name,
+        voiceId: preset.id,
+        baseVoice: explicitProfile?.baseVoice || sp.baseVoice || preset.baseVoice,
+        preferredProvider: explicitProfile?.preferredProvider || sp.preferredProvider || "auto",
+        pitchRegister: explicitProfile?.pitchRegister || sp.pitchRegister || pitchRegister,
+        speed: explicitProfile?.speed || sp.speed || speed,
+        defaultStyle: explicitProfile?.defaultStyle || sp.style || preset.defaultStyle,
+        seed: explicitProfile?.seed ?? sp.seed ?? payload.seed
+      });
+    }
+    const characterLockedProvider = /* @__PURE__ */ new Map();
+    const dialogueOnlyWavBuffers = [];
+    const sceneStitchItems = [];
+    const takeRecordsDraft = [];
+    const speakerBuckets = /* @__PURE__ */ new Map();
+    let dialogueTurnOrdinal = 0;
+    for (let idx = 0; idx < rawLines.length; idx += 1) {
+      const line = rawLines[idx];
+      const itemType = line.type || "dialogue";
+      if (itemType === "pause") {
+        const pauseSec = Math.max(0.2, Math.min(30, Number(line.pauseSeconds) || 1));
+        sceneStitchItems.push({ type: "silence", durationMs: Math.round(pauseSec * 1e3) });
+        continue;
+      }
+      if (itemType === "action") {
+        continue;
+      }
+      if (!line.text.trim()) {
+        continue;
+      }
+      dialogueTurnOrdinal += 1;
+      const sp = speakerMap.get(line.speakerKey) || {
+        id: line.speakerKey,
+        name: line.speakerKey,
         voiceId: "vikram",
         baseVoice: "Puck",
-        style: "Conversational host"
+        style: "Conversational speaker"
       };
-      const spB = speakerMap.get(keyB) || {
-        name: "Ananya",
-        voiceId: "ananya",
-        baseVoice: "Zephyr",
-        style: "Warm co-host"
+      const profile = voiceProfilesMap.get(line.speakerKey) || {
+        id: `vp_${line.speakerKey}_${sp.voiceId}`,
+        characterName: sp.name,
+        voiceId: sp.voiceId,
+        baseVoice: sp.baseVoice || "Puck",
+        preferredProvider: sp.preferredProvider || "auto",
+        pitchRegister: sp.pitchRegister || pitchRegister,
+        speed: sp.speed || speed,
+        defaultStyle: sp.style || "Conversational speaker",
+        seed: sp.seed ?? payload.seed
       };
-      const parts = nonEmptyLines.map((line) => {
-        const speaker = line.speakerKey === keyA ? spA : spB;
-        const pron = applyPronunciationRules(line.text.trim(), activePronunciations, language);
-        pron.appliedTerms.forEach((t) => appliedPronunciations.add(t));
-        const speakerStyle = buildStyleInstruction({
-          language,
-          stylePrompt: speaker.style || "Natural conversational dialogue",
-          speed,
-          pitchRegister,
-          emotionIntensity,
-          expressiveControls: payload.expressiveControls,
-          pronunciationPrompt: pron.pronunciationPrompt,
-          emotionHint: getEmotionStyleHint(line.emotion)
-        });
-        return {
-          text: `${speaker.name}: ${pron.ttsText}`,
-          speechMetadata: {
-            speaker: speaker.name,
-            style: speakerStyle
-          }
-        };
+      if (!voiceProfilesMap.has(line.speakerKey)) {
+        voiceProfilesMap.set(line.speakerKey, profile);
+      }
+      const rawTakeId = line.takeId?.trim() || `${resolvedSceneId}_${line.speakerKey.toLowerCase()}_${String(dialogueTurnOrdinal).padStart(2, "0")}`;
+      const takeId = sanitizeDownloadFilename(rawTakeId.replace(/\.wav$/i, ""));
+      const takeExt = format;
+      const takeFileName = `${takeId}.${takeExt}`;
+      const cleanDisplayText = stripInlinePerformanceTags(line.text.trim());
+      const pron = applyPronunciationRules(line.text.trim(), activePronunciations, language);
+      pron.appliedTerms.forEach((t) => appliedPronunciations.add(t));
+      const actingDirection = line.direction?.trim() || getEmotionStyleHint(line.emotion);
+      const effectiveTakeSpeed = clampSpeed(profile.speed || speed);
+      const effectiveRegister = profile.pitchRegister || pitchRegister;
+      const styleInstruction = buildStyleInstruction({
+        language,
+        stylePrompt: profile.defaultStyle || sp.style || "Conversational dialogue",
+        speed: effectiveTakeSpeed,
+        pitchRegister: effectiveRegister,
+        emotionIntensity,
+        expressiveControls: payload.expressiveControls,
+        pronunciationPrompt: pron.pronunciationPrompt,
+        emotionHint: actingDirection
       });
-      const nativeMultiModel = "gemini-3.8-flash-tts";
-      let nativeSuccess = false;
-      if (ai && modelTier !== "keyless" && !isModelOnCooldown(nativeMultiModel)) {
-        try {
-          const response = await ai.models.generateContent({
-            model: nativeMultiModel,
-            contents: [{ role: "user", parts }],
-            config: {
-              responseModalities: ["AUDIO"],
-              speechConfig: {
-                multiSpeakerVoiceConfig: {
-                  speakerVoiceConfigs: [
-                    {
-                      speaker: spA.name,
-                      voiceConfig: { prebuiltVoiceConfig: { voiceName: spA.baseVoice || "Puck" } }
-                    },
-                    {
-                      speaker: spB.name,
-                      voiceConfig: { prebuiltVoiceConfig: { voiceName: spB.baseVoice || "Kore" } }
-                    }
-                  ]
-                }
-              }
-            }
-          });
-          const audioPart = (response.candidates?.[0]?.content?.parts ?? []).find((p) => p.inlineData?.data);
-          if (audioPart?.inlineData?.data) {
-            rawMasterWav = Buffer.from(audioPart.inlineData.data, "base64");
-            actualModelUsed = nativeMultiModel;
-            nativeSuccess = true;
-          }
-        } catch (err) {
-          if (isQuotaOrRateError(err)) {
-            markModelCooldown(nativeMultiModel, extractRetryAfterSeconds(err));
-          } else if (!isModelNotFoundOrUnsupported(err)) {
-            throw err;
-          }
+      const chunkTier = profile.preferredProvider === "keyless" ? "keyless" : modelTier;
+      const chunkPreferred = chunkTier === "keyless" ? language === "en" ? "keyless:neural-tts" : "keyless:google-tts" : actualModelUsed;
+      const turnResult = await synthesizeSingleChunkAcrossProviders({
+        ai,
+        preferredModel: chunkPreferred,
+        modelTier: chunkTier,
+        text: pron.ttsText,
+        voiceId: profile.voiceId,
+        voiceName: profile.baseVoice,
+        language,
+        pitchRegister: effectiveRegister,
+        speed: effectiveTakeSpeed,
+        styleInstruction,
+        seed: profile.seed,
+        useChunkCache: true
+      });
+      actualModelUsed = turnResult.actualModel;
+      const family = getProviderFamily(turnResult.actualModel);
+      const baselineFamily = characterLockedProvider.get(line.speakerKey);
+      let takeStatus = "complete";
+      let consistencyWarning;
+      if (!baselineFamily) {
+        characterLockedProvider.set(line.speakerKey, family);
+      } else if (baselineFamily !== family) {
+        consistencyWarning = `Voice consistency drift on "${profile.characterName}": baseline used ${baselineFamily}, take "${takeId}" used ${family}.`;
+        if (payload.strictVoiceConsistency) {
+          takeStatus = "failed";
+          throw new InputValidationError(`${consistencyWarning} Strict voice consistency aborted fallback.`);
         }
+        takeStatus = "needs_review";
       }
-      if (!nativeSuccess) {
-        const fallbackBuffers = [];
-        for (const line of nonEmptyLines) {
-          const speaker = line.speakerKey === keyA ? spA : spB;
-          const pron = applyPronunciationRules(line.text.trim(), activePronunciations, language);
-          pron.appliedTerms.forEach((t) => appliedPronunciations.add(t));
-          const speakerStyle = buildStyleInstruction({
-            language,
-            stylePrompt: speaker.style || "Natural conversational dialogue",
-            speed,
-            pitchRegister,
-            emotionIntensity,
-            expressiveControls: payload.expressiveControls,
-            pronunciationPrompt: pron.pronunciationPrompt,
-            emotionHint: getEmotionStyleHint(line.emotion)
-          });
-          const resTurn = await synthesizeSingleChunkAcrossProviders({
-            ai,
-            preferredModel: modelTier === "keyless" ? "keyless:neural-tts" : "gemini-3.8-flash-lite-tts",
-            modelTier: modelTier === "keyless" ? "keyless" : "standard",
-            text: pron.ttsText,
-            voiceId: speaker.voiceId,
-            voiceName: speaker.baseVoice || "Puck",
-            language,
-            pitchRegister,
-            speed,
-            styleInstruction: speakerStyle,
-            seed: payload.seed,
-            useChunkCache: true
-          });
-          fallbackBuffers.push(resTurn.buffer);
-          actualModelUsed = resTurn.actualModel;
-        }
-        const stitched = stitchWavBuffers(fallbackBuffers, 140, targetSampleRate, targetChannels);
-        rawMasterWav = stitched.wavBuffer;
+      const processedTake = processWavAudio(turnResult.buffer, {
+        targetSampleRate,
+        targetChannels,
+        trimSilence: true,
+        normalize,
+        masteringPreset
+      });
+      const parsedTakeWav = parseWavBuffer(processedTake.wavBuffer);
+      const takeAlign = alignWordsToWavPcm(
+        cleanDisplayText,
+        parsedTakeWav.pcm,
+        processedTake.sampleRate,
+        processedTake.channels
+      );
+      const encodedTake = await transcodeWavToFormat(processedTake.wavBuffer, takeExt, bitrateKbps);
+      const savedTakeClip = saveStoredClip({
+        fileName: `${takeId}.${encodedTake.actualFormat}`,
+        wavBuffer: processedTake.wavBuffer,
+        encodedBuffer: encodedTake.actualFormat !== "wav" ? encodedTake.buffer : void 0,
+        format: encodedTake.actualFormat,
+        mimeType: encodedTake.mimeType,
+        sampleRate: processedTake.sampleRate,
+        channels: processedTake.channels,
+        durationMs: processedTake.durationMs,
+        voiceId: profile.voiceId,
+        voiceName: `${profile.characterName} (${profile.baseVoice})`,
+        modelUsed: turnResult.actualModel,
+        language,
+        displayText: cleanDisplayText,
+        stylePrompt: styleInstruction,
+        speed: effectiveTakeSpeed,
+        masteringPreset,
+        timingSource: takeAlign.timingSource,
+        timingConfidence: takeAlign.timingConfidence,
+        wordTimings: takeAlign.wordTimings,
+        phraseTimings: takeAlign.phraseTimings,
+        speechEnvelope: processedTake.speechEnvelope,
+        waveformPeaks: processedTake.waveformPeaks
+      });
+      dialogueOnlyWavBuffers.push(processedTake.wavBuffer);
+      sceneStitchItems.push({
+        type: "audio",
+        wavBuffer: processedTake.wavBuffer,
+        takeId
+      });
+      const list = speakerBuckets.get(profile.characterName) ?? [];
+      list.push(processedTake.wavBuffer);
+      speakerBuckets.set(profile.characterName, list);
+      takeRecordsDraft.push({
+        line,
+        takeId,
+        fileName: `${takeId}.${encodedTake.actualFormat}`,
+        speaker: sp,
+        profile,
+        clipId: savedTakeClip.id,
+        wavBuffer: processedTake.wavBuffer,
+        encodedBuffer: encodedTake.buffer,
+        encodedFormat: encodedTake.actualFormat,
+        durationMs: processedTake.durationMs,
+        modelUsed: turnResult.actualModel,
+        wordTimings: takeAlign.wordTimings,
+        timingSource: takeAlign.timingSource,
+        timingConfidence: takeAlign.timingConfidence,
+        status: takeStatus,
+        consistencyWarning,
+        cleanDisplayText
+      });
+    }
+    const dialogueStitched = stitchWavBuffers(
+      dialogueOnlyWavBuffers,
+      135,
+      targetSampleRate,
+      targetChannels
+    );
+    const sceneStitched = stitchSceneTimelineWav(
+      sceneStitchItems,
+      targetSampleRate,
+      targetChannels,
+      130
+    );
+    const encodedDialogueMaster = await transcodeWavToFormat(
+      dialogueStitched.wavBuffer,
+      format,
+      bitrateKbps
+    );
+    const savedDialogueMaster = saveStoredClip({
+      fileName: `${resolvedSceneId}_dialogue_master.${encodedDialogueMaster.actualFormat}`,
+      wavBuffer: dialogueStitched.wavBuffer,
+      encodedBuffer: encodedDialogueMaster.actualFormat !== "wav" ? encodedDialogueMaster.buffer : void 0,
+      format: encodedDialogueMaster.actualFormat,
+      mimeType: encodedDialogueMaster.mimeType,
+      sampleRate: targetSampleRate,
+      channels: targetChannels,
+      durationMs: dialogueStitched.durationMs,
+      voiceId: "multi-cast",
+      voiceName: `Dialogue Master (${activeSpeakers.map((s) => s.name).join(", ")})`,
+      modelUsed: actualModelUsed,
+      language,
+      displayText: displayTextForCaptions,
+      masteringPreset,
+      timingSource: "forced_alignment",
+      timingConfidence: 0.85,
+      wordTimings: [],
+      phraseTimings: [],
+      speechEnvelope: dialogueStitched.speechEnvelope,
+      waveformPeaks: dialogueStitched.waveformPeaks
+    });
+    const encodedSceneMaster = await transcodeWavToFormat(
+      sceneStitched.wavBuffer,
+      format,
+      bitrateKbps
+    );
+    const savedSceneMaster = saveStoredClip({
+      fileName: `${resolvedSceneId}_scene_master.${encodedSceneMaster.actualFormat}`,
+      wavBuffer: sceneStitched.wavBuffer,
+      encodedBuffer: encodedSceneMaster.actualFormat !== "wav" ? encodedSceneMaster.buffer : void 0,
+      format: encodedSceneMaster.actualFormat,
+      mimeType: encodedSceneMaster.mimeType,
+      sampleRate: targetSampleRate,
+      channels: targetChannels,
+      durationMs: sceneStitched.durationMs,
+      voiceId: "multi-cast",
+      voiceName: `Scene Master (${resolvedSceneId})`,
+      modelUsed: actualModelUsed,
+      language,
+      displayText: displayTextForCaptions,
+      masteringPreset,
+      timingSource: "forced_alignment",
+      timingConfidence: 0.85,
+      wordTimings: [],
+      phraseTimings: [],
+      speechEnvelope: sceneStitched.speechEnvelope,
+      waveformPeaks: sceneStitched.waveformPeaks
+    });
+    multiDialogueMasterMeta = {
+      clipId: savedDialogueMaster.id,
+      audioUrl: `/api/clips/${savedDialogueMaster.id}.${encodedDialogueMaster.actualFormat}?filename=${encodeURIComponent(`${resolvedSceneId}_dialogue_master.${encodedDialogueMaster.actualFormat}`)}`,
+      downloadUrl: `/api/clips/${savedDialogueMaster.id}.${encodedDialogueMaster.actualFormat}?download=1&filename=${encodeURIComponent(`${resolvedSceneId}_dialogue_master.${encodedDialogueMaster.actualFormat}`)}`,
+      durationMs: dialogueStitched.durationMs
+    };
+    multiSceneMasterMeta = {
+      clipId: savedSceneMaster.id,
+      audioUrl: `/api/clips/${savedSceneMaster.id}.${encodedSceneMaster.actualFormat}?filename=${encodeURIComponent(`${resolvedSceneId}_scene_master.${encodedSceneMaster.actualFormat}`)}`,
+      downloadUrl: `/api/clips/${savedSceneMaster.id}.${encodedSceneMaster.actualFormat}?download=1&filename=${encodeURIComponent(`${resolvedSceneId}_scene_master.${encodedSceneMaster.actualFormat}`)}`,
+      durationMs: sceneStitched.durationMs
+    };
+    const audioOffsetByTakeId = /* @__PURE__ */ new Map();
+    const silenceOffsets = sceneStitched.offsets.filter((o) => o.type === "silence");
+    for (const off of sceneStitched.offsets) {
+      if (off.type === "audio" && off.takeId) {
+        audioOffsetByTakeId.set(off.takeId, { startMs: off.startMs, durationMs: off.durationMs });
       }
-    } else {
-      const lineBuffers = [];
-      const speakerBuckets = /* @__PURE__ */ new Map();
-      for (const line of nonEmptyLines) {
-        const sp = speakerMap.get(line.speakerKey) || {
-          name: `Speaker ${line.speakerKey}`,
-          voiceId: "vikram",
-          baseVoice: "Puck",
-          style: "Conversational speaker"
-        };
-        const pron = applyPronunciationRules(line.text.trim(), activePronunciations, language);
-        pron.appliedTerms.forEach((t) => appliedPronunciations.add(t));
-        const styleInstruction = buildStyleInstruction({
-          language,
-          stylePrompt: sp.style || "Conversational speaker",
-          speed,
-          pitchRegister,
-          emotionIntensity,
-          expressiveControls: payload.expressiveControls,
-          pronunciationPrompt: pron.pronunciationPrompt,
-          emotionHint: getEmotionStyleHint(line.emotion)
+    }
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    multiTakesMeta = [];
+    alignedWordsFromSegments = [];
+    segmentsMeta = [];
+    let confTotal = 0;
+    for (let tIdx = 0; tIdx < takeRecordsDraft.length; tIdx += 1) {
+      const draft = takeRecordsDraft[tIdx];
+      const off = audioOffsetByTakeId.get(draft.takeId) ?? {
+        startMs: 0,
+        durationMs: draft.durationMs
+      };
+      confTotal += draft.timingConfidence;
+      const takeAudioUrl = `/api/clips/${draft.clipId}.${draft.encodedFormat}?filename=${encodeURIComponent(draft.fileName)}`;
+      const takeDownloadUrl = `/api/clips/${draft.clipId}.${draft.encodedFormat}?download=1&filename=${encodeURIComponent(draft.fileName)}`;
+      multiTakesMeta.push({
+        index: tIdx,
+        takeId: draft.takeId,
+        takeVersion: 1,
+        previousVersions: [],
+        fileName: draft.fileName,
+        sceneId: resolvedSceneId,
+        speakerKey: draft.line.speakerKey,
+        speakerName: draft.profile.characterName,
+        voiceProfileId: draft.profile.id,
+        voiceId: draft.profile.voiceId,
+        modelUsed: draft.modelUsed,
+        direction: draft.line.direction || draft.line.emotion,
+        text: draft.cleanDisplayText,
+        clipId: draft.clipId,
+        audioUrl: takeAudioUrl,
+        downloadUrl: takeDownloadUrl,
+        durationMs: off.durationMs,
+        timelineStartMs: off.startMs,
+        timingSource: draft.timingSource,
+        timingConfidence: draft.timingConfidence,
+        wordTimings: draft.wordTimings,
+        status: draft.status,
+        consistencyWarning: draft.consistencyWarning
+      });
+      segmentsMeta.push({
+        index: tIdx,
+        text: `${draft.profile.characterName}: ${draft.cleanDisplayText}`,
+        emotion: draft.line.direction || draft.line.emotion,
+        clipId: draft.clipId,
+        audioUrl: takeAudioUrl,
+        durationMs: off.durationMs,
+        startMs: off.startMs,
+        endMs: off.startMs + off.durationMs
+      });
+      for (const wt of draft.wordTimings) {
+        const absStart = off.startMs + wt.startMs;
+        const absEnd = off.startMs + wt.endMs;
+        alignedWordsFromSegments.push({
+          ...wt,
+          segmentIndex: tIdx,
+          emotion: draft.line.direction || draft.line.emotion,
+          startMs: absStart,
+          endMs: absEnd,
+          startSeconds: Number((absStart / 1e3).toFixed(3)),
+          endSeconds: Number((absEnd / 1e3).toFixed(3))
         });
-        const turnResult = await synthesizeSingleChunkAcrossProviders({
-          ai,
-          preferredModel: actualModelUsed,
-          modelTier,
-          text: pron.ttsText,
-          voiceId: sp.voiceId,
-          voiceName: sp.baseVoice || "Puck",
-          language,
-          pitchRegister,
-          speed,
-          styleInstruction,
-          seed: payload.seed,
-          useChunkCache: true
-        });
-        actualModelUsed = turnResult.actualModel;
-        lineBuffers.push(turnResult.buffer);
-        const list = speakerBuckets.get(sp.name) ?? [];
-        list.push(turnResult.buffer);
-        speakerBuckets.set(sp.name, list);
       }
-      const stitched = stitchWavBuffers(lineBuffers, 150, targetSampleRate, targetChannels);
-      rawMasterWav = stitched.wavBuffer;
-      if (payload.separateStems) {
-        stemsMeta = [];
-        for (const [speakerName, bufs] of speakerBuckets.entries()) {
-          const stemStitched = stitchWavBuffers(bufs, 180, targetSampleRate, targetChannels);
-          const stemRecord = saveStoredClip({
-            wavBuffer: stemStitched.wavBuffer,
-            format: "wav",
-            mimeType: "audio/wav",
-            sampleRate: targetSampleRate,
-            channels: targetChannels,
-            durationMs: stemStitched.durationMs,
-            voiceId,
-            voiceName: speakerName,
-            modelUsed: actualModelUsed,
-            language,
-            displayText: `${speakerName} stem`,
-            masteringPreset,
-            timingSource: "estimated",
-            timingConfidence: 0.5,
-            wordTimings: [],
-            phraseTimings: [],
-            speechEnvelope: stemStitched.speechEnvelope,
-            waveformPeaks: stemStitched.waveformPeaks
+    }
+    segmentTimingConfidence = Number((confTotal / Math.max(1, takeRecordsDraft.length)).toFixed(2));
+    const takeByTakeId = new Map(multiTakesMeta.map((t) => [t.takeId, t]));
+    const timelineEntries = [];
+    let silenceCursorIdx = 0;
+    let lastKnownCursorMs = 0;
+    let takeOrdForTimeline = 0;
+    for (const line of rawLines) {
+      const lType = line.type || "dialogue";
+      if (lType === "pause") {
+        const sOff = silenceOffsets[silenceCursorIdx];
+        silenceCursorIdx += 1;
+        const pauseStart = sOff ? sOff.startMs : lastKnownCursorMs;
+        const pauseDur = sOff ? sOff.durationMs : Math.round((line.pauseSeconds || 1) * 1e3);
+        timelineEntries.push({
+          type: "pause",
+          sceneId: resolvedSceneId,
+          startMs: pauseStart,
+          durationMs: pauseDur,
+          startMode: "after_previous"
+        });
+        lastKnownCursorMs = pauseStart + pauseDur;
+      } else if (lType === "action") {
+        timelineEntries.push({
+          type: "action",
+          sceneId: resolvedSceneId,
+          startMs: lastKnownCursorMs,
+          durationMs: 0,
+          startMode: "after_previous",
+          actionText: line.actionText || ""
+        });
+      } else if (line.text.trim()) {
+        const takeRec = multiTakesMeta[takeOrdForTimeline];
+        takeOrdForTimeline += 1;
+        if (takeRec) {
+          const found = takeByTakeId.get(takeRec.takeId) || takeRec;
+          timelineEntries.push({
+            type: "dialogue",
+            sceneId: resolvedSceneId,
+            takeId: found.takeId,
+            takeVersion: found.takeVersion,
+            speaker: found.speakerName,
+            voiceProfileId: found.voiceProfileId,
+            audioUrl: found.audioUrl,
+            startMs: found.timelineStartMs,
+            durationMs: found.durationMs,
+            startMode: "after_previous",
+            wordTimings: found.wordTimings,
+            status: found.status
           });
-          stemsMeta.push({
-            speaker: speakerName,
-            clipId: stemRecord.id,
-            audioUrl: `/api/clips/${stemRecord.id}.wav`,
-            durationMs: stemStitched.durationMs
-          });
+          lastKnownCursorMs = found.timelineStartMs + found.durationMs;
         }
       }
     }
+    multiTimelineManifest = {
+      projectId: payload.projectId,
+      sceneId: resolvedSceneId,
+      mood: sceneMood,
+      ambience: sceneAmbience,
+      totalSceneDurationMs: sceneStitched.durationMs,
+      totalDialogueDurationMs: dialogueStitched.durationMs,
+      timeline: timelineEntries
+    };
+    rawMasterWav = sceneStitched.wavBuffer;
+    if (payload.separateStems) {
+      stemsMeta = [];
+      for (const [speakerName, bufs] of speakerBuckets.entries()) {
+        const stemStitched = stitchWavBuffers(bufs, 180, targetSampleRate, targetChannels);
+        const stemRecord = saveStoredClip({
+          fileName: `${resolvedSceneId}_${sanitizeDownloadFilename(speakerName.toLowerCase())}_stem.wav`,
+          wavBuffer: stemStitched.wavBuffer,
+          format: "wav",
+          mimeType: "audio/wav",
+          sampleRate: targetSampleRate,
+          channels: targetChannels,
+          durationMs: stemStitched.durationMs,
+          voiceId,
+          voiceName: speakerName,
+          modelUsed: actualModelUsed,
+          language,
+          displayText: `${speakerName} stem`,
+          masteringPreset,
+          timingSource: "estimated",
+          timingConfidence: 0.5,
+          wordTimings: [],
+          phraseTimings: [],
+          speechEnvelope: stemStitched.speechEnvelope,
+          waveformPeaks: stemStitched.waveformPeaks
+        });
+        stemsMeta.push({
+          speaker: speakerName,
+          clipId: stemRecord.id,
+          audioUrl: `/api/clips/${stemRecord.id}.wav`,
+          durationMs: stemStitched.durationMs
+        });
+      }
+    }
+    saveSceneRecord({
+      sceneId: resolvedSceneId,
+      projectId: payload.projectId,
+      mood: sceneMood,
+      ambience: sceneAmbience,
+      language,
+      sampleRate: targetSampleRate,
+      channels: targetChannels,
+      masteringPreset,
+      speed,
+      outputMode: resolvedOutputMode,
+      strictVoiceConsistency: payload.strictVoiceConsistency,
+      speakers: activeSpeakers,
+      voiceProfiles: Array.from(voiceProfilesMap.values()),
+      dialogueLines: rawLines,
+      takes: multiTakesMeta,
+      dialogueMasterClipId: savedDialogueMaster.id,
+      sceneMasterClipId: savedSceneMaster.id,
+      timelineManifest: multiTimelineManifest,
+      createdAt: nowIso
+    });
   } else {
     const rawScript = (payload.text || "").trim();
     const parsedSegments = splitScriptIntoSegments(rawScript);
@@ -3162,6 +4324,72 @@ async function synthesizeSpeech(payload) {
         ).wavBuffer;
       }
     }
+  }
+  if (mode === "multi" && multiSceneMasterMeta && multiDialogueMasterMeta) {
+    const primaryMaster = multiSceneMasterMeta;
+    const primaryRec = getClipRecord(primaryMaster.clipId);
+    const primaryAudio = getClipAudioBuffer(primaryMaster.clipId, false);
+    const wordTimings2 = alignedWordsFromSegments || [];
+    const phraseTimings2 = alignWordsToEnvelope(
+      displayTextForCaptions,
+      primaryRec.durationMs,
+      primaryRec.speechEnvelope
+    ).phraseTimings;
+    const primaryAudioPath = `/api/clips/${primaryRec.id}.${primaryRec.format}`;
+    primaryRec.wordTimings = wordTimings2;
+    primaryRec.phraseTimings = phraseTimings2;
+    primaryRec.timingConfidence = segmentTimingConfidence ?? 0.85;
+    primaryRec.segments = segmentsMeta;
+    if (payload.projectId) {
+      addClipToProject(payload.projectId, {
+        clipId: primaryRec.id,
+        title: `${resolvedSceneId} Master`,
+        text: displayTextForCaptions,
+        voiceId: "multi-cast",
+        voiceName: primaryRec.voiceName,
+        language,
+        durationMs: primaryRec.durationMs,
+        sampleRate: primaryRec.sampleRate,
+        channels: primaryRec.channels,
+        audioUrl: primaryAudioPath,
+        downloadUrl: `${primaryAudioPath}?download=1`
+      });
+    }
+    return {
+      clipId: primaryRec.id,
+      audioUrl: primaryMaster.audioUrl,
+      downloadUrl: primaryMaster.downloadUrl,
+      wordSrtUrl: `/api/clips/${primaryRec.id}/subtitles/srt?granularity=word&download=1`,
+      audioBase64: primaryAudio.buffer.toString("base64"),
+      mimeType: primaryAudio.mimeType,
+      format: primaryRec.format,
+      sampleRate: primaryRec.sampleRate,
+      channels: primaryRec.channels,
+      sizeBytes: primaryAudio.buffer.length,
+      modelUsed: actualModelUsed,
+      voiceId: "multi-cast",
+      voiceName: primaryRec.voiceName,
+      voiceUsed: primaryRec.voiceName,
+      durationEstimateSec: Math.max(1, Math.round(primaryRec.durationMs / 1e3)),
+      durationMs: primaryRec.durationMs,
+      timingSource: "forced_alignment",
+      timingConfidence: segmentTimingConfidence ?? 0.85,
+      ...payload.returnWordTimings === false ? {} : { wordTimings: wordTimings2, phraseTimings: phraseTimings2 },
+      ...payload.includeWordLevelSrt && wordTimings2.length > 0 ? { wordSrt: generateWordLevelSrt(wordTimings2) } : {},
+      speechEnvelope: primaryRec.speechEnvelope,
+      ...payload.returnWaveformPeaks === false ? {} : { waveformPeaks: primaryRec.waveformPeaks },
+      segments: segmentsMeta,
+      stems: stemsMeta,
+      appliedPronunciations: Array.from(appliedPronunciations),
+      projectId: payload.projectId,
+      sceneId: resolvedSceneId,
+      outputMode: resolvedOutputMode,
+      dialogueMaster: multiDialogueMasterMeta,
+      sceneMaster: multiSceneMasterMeta,
+      takes: resolvedOutputMode === "single_wav" ? void 0 : multiTakesMeta,
+      timelineManifest: multiTimelineManifest,
+      pacingReport: multiPacingReport
+    };
   }
   const processed = processWavAudio(rawMasterWav, {
     targetSampleRate,
@@ -3773,10 +5001,390 @@ async function replaceAudioSegmentFromBuffer(params) {
     waveformPeaks
   };
 }
+async function regenerateTake(params) {
+  const lookupKey = params.sceneId?.trim() || params.clipId?.trim();
+  if (!lookupKey) {
+    throw new InputValidationError("Provide sceneId or clipId to locate the multi-speaker scene.");
+  }
+  const scene = getSceneRecord(lookupKey);
+  if (!scene) {
+    throw new InputValidationError(`Scene '${lookupKey}' not found.`);
+  }
+  const targetIdx = scene.takes.findIndex((t) => t.takeId === params.takeId);
+  if (targetIdx < 0) {
+    throw new InputValidationError(
+      `Take '${params.takeId}' not found in scene '${scene.sceneId}'.`
+    );
+  }
+  const oldTake = scene.takes[targetIdx];
+  const nextText = (params.text ?? oldTake.text).trim();
+  if (!nextText) {
+    throw new InputValidationError("Replacement take text cannot be empty.");
+  }
+  const nextDirection = params.direction ?? oldTake.direction;
+  const profile = scene.voiceProfiles.find((vp) => vp.id === oldTake.voiceProfileId);
+  const voicePreset = VOICE_PRESETS.find((v) => v.id === (params.voiceId || oldTake.voiceId)) ?? VOICE_PRESETS[0];
+  const activePronunciations = listPronunciations();
+  const cleanDisplayText = stripInlinePerformanceTags(nextText);
+  const pron = applyPronunciationRules(nextText, activePronunciations, scene.language);
+  const effectiveSpeed = clampSpeed(params.speed ?? profile?.speed ?? scene.speed);
+  const styleInstruction = buildStyleInstruction({
+    language: scene.language,
+    stylePrompt: profile?.defaultStyle || voicePreset.defaultStyle,
+    speed: effectiveSpeed,
+    pitchRegister: profile?.pitchRegister || "balanced",
+    pronunciationPrompt: pron.pronunciationPrompt,
+    emotionHint: nextDirection
+  });
+  const ai = getGeminiClientOptional();
+  const preferredModel = oldTake.modelUsed || "gemini-3.8-flash-lite-tts";
+  const takeTier = preferredModel.startsWith("keyless:") ? "keyless" : "standard";
+  const synthRes = await synthesizeSingleChunkAcrossProviders({
+    ai,
+    preferredModel,
+    modelTier: takeTier,
+    text: pron.ttsText,
+    voiceId: voicePreset.id,
+    voiceName: voicePreset.baseVoice,
+    language: scene.language,
+    pitchRegister: profile?.pitchRegister || "balanced",
+    speed: effectiveSpeed,
+    styleInstruction,
+    seed: profile?.seed,
+    useChunkCache: false
+  });
+  const processed = processWavAudio(synthRes.buffer, {
+    targetSampleRate: scene.sampleRate,
+    targetChannels: scene.channels,
+    trimSilence: true,
+    normalize: true,
+    masteringPreset: scene.masteringPreset
+  });
+  const parsedTakeWav = parseWavBuffer(processed.wavBuffer);
+  const align = alignWordsToWavPcm(
+    cleanDisplayText,
+    parsedTakeWav.pcm,
+    scene.sampleRate,
+    scene.channels
+  );
+  const nextVersion = oldTake.takeVersion + 1;
+  const versionedFileName = `${oldTake.takeId}_v${nextVersion}.wav`;
+  const savedTakeClip = saveStoredClip({
+    fileName: versionedFileName,
+    wavBuffer: processed.wavBuffer,
+    format: "wav",
+    mimeType: "audio/wav",
+    sampleRate: scene.sampleRate,
+    channels: scene.channels,
+    durationMs: processed.durationMs,
+    voiceId: voicePreset.id,
+    voiceName: `${oldTake.speakerName} (${voicePreset.baseVoice})`,
+    modelUsed: synthRes.actualModel,
+    language: scene.language,
+    displayText: cleanDisplayText,
+    stylePrompt: styleInstruction,
+    speed: effectiveSpeed,
+    masteringPreset: scene.masteringPreset,
+    timingSource: align.timingSource,
+    timingConfidence: align.timingConfidence,
+    wordTimings: align.wordTimings,
+    phraseTimings: align.phraseTimings,
+    speechEnvelope: processed.speechEnvelope,
+    waveformPeaks: processed.waveformPeaks
+  });
+  const expectedFamily = getProviderFamily(oldTake.modelUsed);
+  const actualFamily = getProviderFamily(synthRes.actualModel);
+  const driftWarning = expectedFamily !== actualFamily && !params.voiceId ? `Re-take used ${actualFamily} instead of prior ${expectedFamily}.` : void 0;
+  const previousVersions = [
+    ...oldTake.previousVersions ?? [],
+    {
+      version: oldTake.takeVersion,
+      clipId: oldTake.clipId,
+      audioUrl: oldTake.audioUrl,
+      downloadUrl: oldTake.downloadUrl,
+      durationMs: oldTake.durationMs,
+      modelUsed: oldTake.modelUsed,
+      text: oldTake.text,
+      direction: oldTake.direction,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    }
+  ];
+  const takeAudioUrl = `/api/clips/${savedTakeClip.id}.wav?filename=${encodeURIComponent(versionedFileName)}`;
+  const takeDownloadUrl = `/api/clips/${savedTakeClip.id}.wav?download=1&filename=${encodeURIComponent(versionedFileName)}`;
+  const updatedTakes = scene.takes.map(
+    (t, idx) => idx === targetIdx ? {
+      ...t,
+      takeVersion: nextVersion,
+      previousVersions,
+      fileName: versionedFileName,
+      voiceId: voicePreset.id,
+      modelUsed: synthRes.actualModel,
+      direction: nextDirection,
+      text: cleanDisplayText,
+      clipId: savedTakeClip.id,
+      audioUrl: takeAudioUrl,
+      downloadUrl: takeDownloadUrl,
+      durationMs: processed.durationMs,
+      timingSource: align.timingSource,
+      timingConfidence: align.timingConfidence,
+      wordTimings: align.wordTimings,
+      status: driftWarning ? "needs_review" : "complete",
+      consistencyWarning: driftWarning
+    } : t
+  );
+  const updatedDialogueLines = scene.dialogueLines.map(
+    (l) => l.takeId === params.takeId || (l.type || "dialogue") === "dialogue" && l.text === oldTake.text && updatedTakes[targetIdx].takeId === params.takeId ? { ...l, text: nextText, direction: nextDirection } : l
+  );
+  const shouldRebuild = params.rebuildMaster !== false;
+  const takeByTakeId = new Map(updatedTakes.map((t) => [t.takeId, t]));
+  const takeByOrdinal = [...updatedTakes];
+  const dialogueBuffers = [];
+  const sceneItems = [];
+  let ord = 0;
+  for (const line of updatedDialogueLines) {
+    const lType = line.type || "dialogue";
+    if (lType === "pause") {
+      sceneItems.push({
+        type: "silence",
+        durationMs: Math.round((line.pauseSeconds || 1) * 1e3)
+      });
+      continue;
+    }
+    if (lType === "action" || !line.text.trim()) continue;
+    const takeRec = line.takeId && takeByTakeId.get(line.takeId) || takeByOrdinal[ord];
+    ord += 1;
+    if (!takeRec) continue;
+    const clipBuf = getClipAudioBuffer(takeRec.clipId, true);
+    if (!clipBuf) continue;
+    dialogueBuffers.push(clipBuf.buffer);
+    sceneItems.push({ type: "audio", wavBuffer: clipBuf.buffer, takeId: takeRec.takeId });
+  }
+  let dialogueMasterMeta = scene.dialogueMasterClipId ? (() => {
+    const rec = getClipRecord(scene.dialogueMasterClipId);
+    return rec ? {
+      clipId: rec.id,
+      audioUrl: `/api/clips/${rec.id}.${rec.format}`,
+      downloadUrl: `/api/clips/${rec.id}.${rec.format}?download=1`,
+      durationMs: rec.durationMs
+    } : void 0;
+  })() : void 0;
+  let sceneMasterMeta = scene.sceneMasterClipId ? (() => {
+    const rec = getClipRecord(scene.sceneMasterClipId);
+    return rec ? {
+      clipId: rec.id,
+      audioUrl: `/api/clips/${rec.id}.${rec.format}`,
+      downloadUrl: `/api/clips/${rec.id}.${rec.format}?download=1`,
+      durationMs: rec.durationMs
+    } : void 0;
+  })() : void 0;
+  let finalMasterWavBuffer = processed.wavBuffer;
+  let finalMasterRecord = savedTakeClip;
+  let finalWordTimings = align.wordTimings;
+  let finalSegments;
+  if (shouldRebuild && sceneItems.length > 0) {
+    const dStitched = stitchWavBuffers(dialogueBuffers, 135, scene.sampleRate, scene.channels);
+    const sStitched = stitchSceneTimelineWav(sceneItems, scene.sampleRate, scene.channels, 130);
+    const savedDMaster = saveStoredClip({
+      fileName: `${scene.sceneId}_dialogue_master.wav`,
+      wavBuffer: dStitched.wavBuffer,
+      format: "wav",
+      mimeType: "audio/wav",
+      sampleRate: scene.sampleRate,
+      channels: scene.channels,
+      durationMs: dStitched.durationMs,
+      voiceId: "multi-cast",
+      voiceName: `Dialogue Master (${scene.speakers.map((s) => s.name).join(", ")})`,
+      modelUsed: synthRes.actualModel,
+      language: scene.language,
+      displayText: updatedTakes.map((t) => `${t.speakerName}: ${t.text}`).join(" "),
+      masteringPreset: scene.masteringPreset,
+      timingSource: "forced_alignment",
+      timingConfidence: 0.85,
+      wordTimings: [],
+      phraseTimings: [],
+      speechEnvelope: dStitched.speechEnvelope,
+      waveformPeaks: dStitched.waveformPeaks
+    });
+    const savedSMaster = saveStoredClip({
+      fileName: `${scene.sceneId}_scene_master.wav`,
+      wavBuffer: sStitched.wavBuffer,
+      format: "wav",
+      mimeType: "audio/wav",
+      sampleRate: scene.sampleRate,
+      channels: scene.channels,
+      durationMs: sStitched.durationMs,
+      voiceId: "multi-cast",
+      voiceName: `Scene Master (${scene.sceneId})`,
+      modelUsed: synthRes.actualModel,
+      language: scene.language,
+      displayText: updatedTakes.map((t) => `${t.speakerName}: ${t.text}`).join(" "),
+      masteringPreset: scene.masteringPreset,
+      timingSource: "forced_alignment",
+      timingConfidence: 0.85,
+      wordTimings: [],
+      phraseTimings: [],
+      speechEnvelope: sStitched.speechEnvelope,
+      waveformPeaks: sStitched.waveformPeaks
+    });
+    const audioOffMap = /* @__PURE__ */ new Map();
+    const silenceOffsets = sStitched.offsets.filter((o) => o.type === "silence");
+    for (const off of sStitched.offsets) {
+      if (off.type === "audio" && off.takeId) {
+        audioOffMap.set(off.takeId, { startMs: off.startMs, durationMs: off.durationMs });
+      }
+    }
+    finalWordTimings = [];
+    finalSegments = [];
+    for (let i = 0; i < updatedTakes.length; i += 1) {
+      const tk = updatedTakes[i];
+      const off = audioOffMap.get(tk.takeId);
+      if (off) {
+        tk.timelineStartMs = off.startMs;
+        tk.durationMs = off.durationMs;
+      }
+      finalSegments.push({
+        index: i,
+        text: `${tk.speakerName}: ${tk.text}`,
+        emotion: tk.direction,
+        clipId: tk.clipId,
+        audioUrl: tk.audioUrl,
+        durationMs: tk.durationMs,
+        startMs: tk.timelineStartMs,
+        endMs: tk.timelineStartMs + tk.durationMs
+      });
+      for (const wt of tk.wordTimings) {
+        const s = tk.timelineStartMs + wt.startMs;
+        const e = tk.timelineStartMs + wt.endMs;
+        finalWordTimings.push({
+          ...wt,
+          segmentIndex: i,
+          emotion: tk.direction,
+          startMs: s,
+          endMs: e,
+          startSeconds: Number((s / 1e3).toFixed(3)),
+          endSeconds: Number((e / 1e3).toFixed(3))
+        });
+      }
+    }
+    savedSMaster.wordTimings = finalWordTimings;
+    savedSMaster.segments = finalSegments;
+    dialogueMasterMeta = {
+      clipId: savedDMaster.id,
+      audioUrl: `/api/clips/${savedDMaster.id}.wav?filename=${encodeURIComponent(`${scene.sceneId}_dialogue_master.wav`)}`,
+      downloadUrl: `/api/clips/${savedDMaster.id}.wav?download=1&filename=${encodeURIComponent(`${scene.sceneId}_dialogue_master.wav`)}`,
+      durationMs: dStitched.durationMs
+    };
+    sceneMasterMeta = {
+      clipId: savedSMaster.id,
+      audioUrl: `/api/clips/${savedSMaster.id}.wav?filename=${encodeURIComponent(`${scene.sceneId}_scene_master.wav`)}`,
+      downloadUrl: `/api/clips/${savedSMaster.id}.wav?download=1&filename=${encodeURIComponent(`${scene.sceneId}_scene_master.wav`)}`,
+      durationMs: sStitched.durationMs
+    };
+    finalMasterWavBuffer = sStitched.wavBuffer;
+    finalMasterRecord = savedSMaster;
+    const newTimeline = [];
+    let sIdx = 0;
+    let cursorMs = 0;
+    let dOrd = 0;
+    for (const line of updatedDialogueLines) {
+      const lType = line.type || "dialogue";
+      if (lType === "pause") {
+        const sOff = silenceOffsets[sIdx];
+        sIdx += 1;
+        const st = sOff ? sOff.startMs : cursorMs;
+        const dur = sOff ? sOff.durationMs : Math.round((line.pauseSeconds || 1) * 1e3);
+        newTimeline.push({
+          type: "pause",
+          sceneId: scene.sceneId,
+          startMs: st,
+          durationMs: dur,
+          startMode: "after_previous"
+        });
+        cursorMs = st + dur;
+      } else if (lType === "action") {
+        newTimeline.push({
+          type: "action",
+          sceneId: scene.sceneId,
+          startMs: cursorMs,
+          durationMs: 0,
+          startMode: "after_previous",
+          actionText: line.actionText || ""
+        });
+      } else if (line.text.trim()) {
+        const tk = updatedTakes[dOrd];
+        dOrd += 1;
+        if (tk) {
+          newTimeline.push({
+            type: "dialogue",
+            sceneId: scene.sceneId,
+            takeId: tk.takeId,
+            takeVersion: tk.takeVersion,
+            speaker: tk.speakerName,
+            voiceProfileId: tk.voiceProfileId,
+            audioUrl: tk.audioUrl,
+            startMs: tk.timelineStartMs,
+            durationMs: tk.durationMs,
+            startMode: "after_previous",
+            wordTimings: tk.wordTimings,
+            status: tk.status
+          });
+          cursorMs = tk.timelineStartMs + tk.durationMs;
+        }
+      }
+    }
+    scene.timelineManifest = {
+      ...scene.timelineManifest,
+      totalSceneDurationMs: sStitched.durationMs,
+      totalDialogueDurationMs: dStitched.durationMs,
+      timeline: newTimeline
+    };
+  }
+  saveSceneRecord({
+    ...scene,
+    dialogueLines: updatedDialogueLines,
+    takes: updatedTakes,
+    dialogueMasterClipId: dialogueMasterMeta?.clipId ?? scene.dialogueMasterClipId,
+    sceneMasterClipId: sceneMasterMeta?.clipId ?? scene.sceneMasterClipId
+  });
+  const primaryUrl = sceneMasterMeta?.audioUrl || takeAudioUrl;
+  const primaryDownload = sceneMasterMeta?.downloadUrl || takeDownloadUrl;
+  return {
+    clipId: finalMasterRecord.id,
+    audioUrl: primaryUrl,
+    downloadUrl: primaryDownload,
+    wordSrtUrl: `/api/clips/${finalMasterRecord.id}/subtitles/srt?granularity=word&download=1`,
+    audioBase64: finalMasterWavBuffer.toString("base64"),
+    mimeType: "audio/wav",
+    format: "wav",
+    sampleRate: finalMasterRecord.sampleRate,
+    channels: finalMasterRecord.channels,
+    sizeBytes: finalMasterWavBuffer.length,
+    modelUsed: finalMasterRecord.modelUsed,
+    voiceId: finalMasterRecord.voiceId,
+    voiceName: finalMasterRecord.voiceName,
+    voiceUsed: finalMasterRecord.voiceName,
+    durationEstimateSec: Math.max(1, Math.round(finalMasterRecord.durationMs / 1e3)),
+    durationMs: finalMasterRecord.durationMs,
+    timingSource: "forced_alignment",
+    timingConfidence: finalMasterRecord.timingConfidence ?? 0.85,
+    wordTimings: finalWordTimings,
+    speechEnvelope: finalMasterRecord.speechEnvelope,
+    waveformPeaks: finalMasterRecord.waveformPeaks,
+    segments: finalSegments,
+    sceneId: scene.sceneId,
+    projectId: scene.projectId,
+    outputMode: scene.outputMode,
+    dialogueMaster: dialogueMasterMeta,
+    sceneMaster: sceneMasterMeta,
+    takes: updatedTakes,
+    timelineManifest: scene.timelineManifest,
+    pacingReport: analyzeDialoguePacing(updatedDialogueLines, scene.speakers)
+  };
+}
 
 // src/mcp/createSvaraMcpServer.ts
-var SVARA_MCP_VERSION = "2.3.0";
-var SVARA_MCP_BUILD = "2026-11-16.3";
+var SVARA_MCP_VERSION = "2.4.0";
+var SVARA_MCP_BUILD = "2026-11-17.1";
 var SVARA_MCP_INSTRUCTIONS = `Svara Studio v${SVARA_MCP_VERSION} is a bilingual English, Hindi (\u0939\u093F\u0928\u094D\u0926\u0940), and Hinglish speech production server (MCP + OpenAPI/Plugin) for video creators, reels, documentaries, and podcasts.
 Recommended creator workflow:
 1. Discover voices via list_voices or inspect saved presets via list_voice_presets, and audition quickly with preview_voice.
@@ -3806,15 +5414,41 @@ function handleMcpToolError(error) {
 }
 function buildAudioToolResult(publicBaseUrl, res, extraMeta = {}) {
   const base = publicBaseUrl.replace(/\/$/, "");
-  const fullAudioUrl = `${base}${res.audioUrl}`;
-  const fullDownloadUrl = `${base}${res.downloadUrl || `${res.audioUrl}?download=1`}`;
-  const fullWordSrtUrl = res.clipId ? `${base}${res.wordSrtUrl || `/api/clips/${res.clipId}/subtitles/srt?granularity=word&download=1`}` : void 0;
+  const withBase = (relOrAbs) => {
+    if (!relOrAbs) return void 0;
+    return relOrAbs.startsWith("http") ? relOrAbs : `${base}${relOrAbs}`;
+  };
+  const fullAudioUrl = withBase(res.audioUrl) || `${base}${res.audioUrl}`;
+  const fullDownloadUrl = withBase(res.downloadUrl) || `${base}${res.audioUrl}?download=1`;
+  const fullWordSrtUrl = res.clipId ? withBase(res.wordSrtUrl) || `${base}/api/clips/${res.clipId}/subtitles/srt?granularity=word&download=1` : void 0;
   const ext = res.format || "wav";
-  const fileName = `svara-${res.clipId}.${ext}`;
+  const fileName = res.sceneId ? `${res.sceneId}_scene_master.${ext}` : `svara-${res.clipId}.${ext}`;
   const resourceUri = `svara://clips/${fileName}`;
   const durationMs = res.durationMs ?? (res.durationEstimateSec || 1) * 1e3;
   const durationSeconds = Number((durationMs / 1e3).toFixed(2));
   const voiceUsed = res.voiceUsed || res.voiceName || "Svara Voice";
+  const expandedTakes = res.takes?.map((t) => ({
+    ...t,
+    audioUrl: withBase(t.audioUrl) || t.audioUrl,
+    downloadUrl: withBase(t.downloadUrl) || t.downloadUrl
+  }));
+  const expandedDialogueMaster = res.dialogueMaster ? {
+    ...res.dialogueMaster,
+    audioUrl: withBase(res.dialogueMaster.audioUrl) || res.dialogueMaster.audioUrl,
+    downloadUrl: withBase(res.dialogueMaster.downloadUrl) || res.dialogueMaster.downloadUrl
+  } : void 0;
+  const expandedSceneMaster = res.sceneMaster ? {
+    ...res.sceneMaster,
+    audioUrl: withBase(res.sceneMaster.audioUrl) || res.sceneMaster.audioUrl,
+    downloadUrl: withBase(res.sceneMaster.downloadUrl) || res.sceneMaster.downloadUrl
+  } : void 0;
+  const expandedTimelineManifest = res.timelineManifest ? {
+    ...res.timelineManifest,
+    timeline: res.timelineManifest.timeline.map((entry) => ({
+      ...entry,
+      ...entry.audioUrl ? { audioUrl: withBase(entry.audioUrl) || entry.audioUrl } : {}
+    }))
+  } : void 0;
   const structuredPayload = {
     status: "synthesized",
     clipId: res.clipId,
@@ -3854,6 +5488,14 @@ function buildAudioToolResult(publicBaseUrl, res, extraMeta = {}) {
     speechEnvelope: res.speechEnvelope ?? [],
     ...res.segments ? { segments: res.segments } : {},
     ...res.stems ? { stems: res.stems } : {},
+    ...res.projectId ? { projectId: res.projectId } : {},
+    ...res.sceneId ? { sceneId: res.sceneId } : {},
+    ...res.outputMode ? { outputMode: res.outputMode } : {},
+    ...expandedDialogueMaster ? { dialogueMaster: expandedDialogueMaster } : {},
+    ...expandedSceneMaster ? { sceneMaster: expandedSceneMaster } : {},
+    ...expandedTakes ? { takes: expandedTakes } : {},
+    ...expandedTimelineManifest ? { timelineManifest: expandedTimelineManifest } : {},
+    ...res.pacingReport ? { pacingReport: res.pacingReport } : {},
     ...extraMeta
   };
   const content = [
@@ -3866,6 +5508,26 @@ function buildAudioToolResult(publicBaseUrl, res, extraMeta = {}) {
       size: res.sizeBytes
     }
   ];
+  if (expandedDialogueMaster && expandedDialogueMaster.clipId !== res.clipId) {
+    content.push({
+      type: "resource_link",
+      uri: expandedDialogueMaster.downloadUrl,
+      name: `${res.sceneId || "scene"}_dialogue_master.${ext}`,
+      title: `Dialogue Master (${(expandedDialogueMaster.durationMs / 1e3).toFixed(2)}s)`,
+      mimeType: res.mimeType
+    });
+  }
+  if (expandedTakes && expandedTakes.length <= 25) {
+    for (const tk of expandedTakes) {
+      content.push({
+        type: "resource_link",
+        uri: tk.downloadUrl,
+        name: tk.fileName,
+        title: `${tk.takeId} \u2014 ${tk.speakerName} (${(tk.durationMs / 1e3).toFixed(2)}s)`,
+        mimeType: "audio/wav"
+      });
+    }
+  }
   if (res.audioBase64 && res.audioBase64.length <= 16e6) {
     content.push({
       type: "audio",
@@ -3884,9 +5546,10 @@ function buildAudioToolResult(publicBaseUrl, res, extraMeta = {}) {
   const rateKhz = ((res.sampleRate ?? 48e3) / 1e3).toFixed(res.sampleRate === 44100 ? 1 : 0);
   const channelLabel = res.channels === 2 ? "stereo" : "mono";
   const wordCount = res.wordTimings?.length ?? 0;
+  const takeSuffix = expandedTakes?.length ? ` \xB7 Named Takes: ${expandedTakes.length}` : "";
   content.push({
     type: "text",
-    text: `Synthesized ${durationSeconds}s ${ext.toUpperCase()} (${rateKhz} kHz ${channelLabel}) with ${voiceUsed} via ${res.modelUsed}. Clip ID: ${res.clipId} \xB7 Words: ${wordCount} (${structuredPayload.timingSource}). Download: ${fullDownloadUrl}`
+    text: `Synthesized ${durationSeconds}s ${ext.toUpperCase()} (${rateKhz} kHz ${channelLabel}) with ${voiceUsed} via ${res.modelUsed}. Clip ID: ${res.clipId}${takeSuffix} \xB7 Words: ${wordCount} (${structuredPayload.timingSource}). Download: ${fullDownloadUrl}`
   });
   return {
     content,
@@ -4384,20 +6047,31 @@ function createSvaraMcpServer(publicBaseUrl) {
   server.registerTool(
     "generate_dialogue",
     {
-      title: "Generate Multi-Speaker Dialogue (2\u20136 Speakers + Stems)",
-      description: "Generate multi-speaker podcasts or scenes (2 to 6 speakers) in English, Hindi, or Hinglish with backchanneling (|yeah|, |mhm|), per-line emotion, and optional speaker-separated stems.",
+      title: "Generate Multi-Speaker Dialogue & Named Screenplay Takes",
+      description: "Generate multi-speaker scenes (2 to 12 speakers) from either a formatted screenplay (SCENE/TAKE/PAUSE/ACTION or shorthand `takeId \u2014 character (voice) \u2014 direction`) or structured turns[]. Enforces per-character voice consistency, keeps acting directions out of spoken text, outputs Dialogue Master WAV, Scene Master WAV (with PAUSE silences), individual named take WAVs, timelineManifest, and pacingReport.",
       inputSchema: {
-        language: z.enum(["en", "hi", "bilingual"]).default("bilingual"),
-        speed: z.number().min(0.7).max(1.4).default(1),
+        language: z.enum(["en", "hi", "bilingual"]).optional().default("bilingual"),
+        speed: z.number().min(0.7).max(1.4).optional().default(1),
+        modelTier: z.enum(["standard", "expressive", "keyless"]).optional().default("standard"),
         separateStems: z.boolean().optional().default(false),
+        formattedScript: z.string().optional().describe("Full scene script (SCENE:/TAKE:/PAUSE:/ACTION: or shorthand `p1_naina_1 \u2014 naina (meera) \u2014 direction` format)."),
+        outputMode: z.enum(["both", "single_wav", "multi_named_wavs"]).optional().default("both").describe('Defaults to "both": returns named individual take WAVs plus Dialogue Master and Scene Master WAVs.'),
+        sceneId: z.string().optional(),
+        projectId: z.string().optional(),
+        strictVoiceConsistency: z.boolean().optional().default(false),
+        includeWordLevelSrt: z.boolean().optional().default(false),
         speakers: z.array(
           z.object({
             key: z.string().min(1),
             name: z.string().min(1),
             voiceId: z.string().min(1),
-            style: z.string().optional()
+            style: z.string().optional(),
+            pitchRegister: z.enum(["deep", "balanced", "bright"]).optional(),
+            speed: z.number().min(0.7).max(1.4).optional(),
+            preferredProvider: z.enum(["auto", "gemini", "keyless", "openai", "elevenlabs"]).optional(),
+            seed: z.number().int().optional()
           })
-        ).min(2).max(6).optional(),
+        ).min(1).max(12).optional(),
         speakerAName: z.string().optional(),
         speakerAVoiceId: z.string().optional(),
         speakerAStyle: z.string().optional(),
@@ -4406,15 +6080,23 @@ function createSvaraMcpServer(publicBaseUrl) {
         speakerBStyle: z.string().optional(),
         turns: z.array(
           z.object({
-            speaker: z.string().min(1),
-            text: z.string().min(1),
-            emotion: z.string().optional()
+            type: z.enum(["dialogue", "pause", "action"]).optional(),
+            takeId: z.string().optional(),
+            speaker: z.string().optional().default("A"),
+            text: z.string().optional().default(""),
+            emotion: z.string().optional(),
+            direction: z.string().optional(),
+            pauseSeconds: z.number().min(0.2).max(30).optional(),
+            actionText: z.string().optional()
           })
-        ).min(1)
+        ).optional()
       }
     },
     async (args) => {
       try {
+        if (!args.formattedScript?.trim() && (!args.turns || args.turns.length === 0)) {
+          throw new Error("Provide formattedScript or at least one entry in turns.");
+        }
         const speakerList = args.speakers?.length ? args.speakers.map((s) => {
           const p = VOICE_PRESETS.find((v) => v.id === s.voiceId) ?? VOICE_PRESETS[0];
           return {
@@ -4422,9 +6104,13 @@ function createSvaraMcpServer(publicBaseUrl) {
             name: s.name,
             voiceId: p.id,
             baseVoice: p.baseVoice,
-            style: s.style || p.defaultStyle
+            style: s.style || p.defaultStyle,
+            pitchRegister: s.pitchRegister,
+            speed: s.speed,
+            preferredProvider: s.preferredProvider,
+            seed: s.seed
           };
-        }) : [
+        }) : args.formattedScript?.trim() ? void 0 : [
           (() => {
             const p = VOICE_PRESETS.find((v) => v.id === (args.speakerAVoiceId || "vikram")) ?? VOICE_PRESETS[3];
             return {
@@ -4449,25 +6135,81 @@ function createSvaraMcpServer(publicBaseUrl) {
         const res = await synthesizeSpeech({
           mode: "multi",
           language: args.language,
-          modelTier: "standard",
+          modelTier: args.modelTier,
           text: "",
-          voiceName: speakerList[0].baseVoice,
+          formattedScript: args.formattedScript,
+          outputMode: args.outputMode,
+          sceneId: args.sceneId,
+          projectId: args.projectId,
+          strictVoiceConsistency: args.strictVoiceConsistency,
+          includeWordLevelSrt: args.includeWordLevelSrt,
+          voiceName: speakerList?.[0]?.baseVoice || "Puck",
           stylePrompt: "",
           speed: args.speed,
           speakerList,
           separateStems: args.separateStems,
-          dialogueLines: args.turns.map((t, i) => ({
+          dialogueLines: args.turns?.map((t, i) => ({
             id: `turn-${i + 1}`,
-            speakerKey: t.speaker,
-            text: t.text,
-            emotion: t.emotion
+            type: t.type || "dialogue",
+            takeId: t.takeId,
+            speakerKey: t.speaker || "A",
+            text: t.text || "",
+            emotion: t.direction || t.emotion,
+            direction: t.direction || t.emotion,
+            pauseSeconds: t.pauseSeconds,
+            actionText: t.actionText
           })),
           sampleRate: 48e3,
           channels: 1
         });
-        return buildAudioToolResult(publicBaseUrl, res, {
-          speakers: speakerList.map((s) => s.name)
-        });
+        return buildAudioToolResult(publicBaseUrl, res);
+      } catch (error) {
+        return handleMcpToolError(error);
+      }
+    }
+  );
+  server.registerTool(
+    "parse_screenplay",
+    {
+      title: "Parse Multi-Speech Screenplay & Analyze Pacing",
+      description: "Validate and parse a structured screenplay (SCENE/TAKE/PAUSE/ACTION) or shorthand take script (`p1_naina_1 \u2014 naina (meera) \u2014 direction`) into cast profiles, timeline items, duplicate-take checks, and Dialogue Pacing Analyzer metrics before synthesis.",
+      inputSchema: {
+        formattedScript: z.string().min(1)
+      }
+    },
+    async ({ formattedScript }) => {
+      const parsed = parseScreenplayScript(formattedScript);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Parsed scene '${parsed.sceneId}': ${parsed.speakers.length} characters, ${parsed.dialogueCount} takes, ${parsed.pauseCount} pauses, ${parsed.actionCount} actions (${parsed.pacingReport.speakerChangesPerMinute} speaker switches/min). Errors: ${parsed.errors.length}, Warnings: ${parsed.warnings.length}.`
+          }
+        ],
+        structuredContent: { ...parsed }
+      };
+    }
+  );
+  server.registerTool(
+    "regenerate_take",
+    {
+      title: "Regenerate Single Named Take in Multi-Speaker Scene",
+      description: "Nondestructively regenerate one named takeId inside a saved multi-speaker scene. Preserves all other takes and their clipIds, increments takeVersion (v1 -> v2), keeps previousVersions[], updates downstream timeline startMs, and optionally rebuilds Dialogue Master and Scene Master WAVs.",
+      inputSchema: {
+        sceneId: z.string().optional().describe("Scene ID (e.g. office_cabin) or sceneId returned by generate_dialogue."),
+        clipId: z.string().optional().describe("Optional Scene Master, Dialogue Master, or take clipId used to locate the scene."),
+        takeId: z.string().min(1).describe("Target takeId to regenerate (e.g. p1_arjun_01)."),
+        text: z.string().optional(),
+        direction: z.string().optional(),
+        voiceId: z.string().optional(),
+        speed: z.number().min(0.7).max(1.4).optional(),
+        rebuildMaster: z.boolean().optional().default(true)
+      }
+    },
+    async (args) => {
+      try {
+        const res = await regenerateTake(args);
+        return buildAudioToolResult(publicBaseUrl, res, { regeneratedTakeId: args.takeId });
       } catch (error) {
         return handleMcpToolError(error);
       }
@@ -5066,14 +6808,44 @@ function buildOpenApiSpec(baseUrl) {
                       default: false,
                       description: "When true, includes inline word-level .SRT in response.wordSrt."
                     },
+                    formattedScript: {
+                      type: "string",
+                      description: "Full multi-speaker screenplay (SCENE/TAKE/PAUSE/ACTION or shorthand `takeId \u2014 speaker (voice) \u2014 direction`)."
+                    },
+                    outputMode: {
+                      type: "string",
+                      enum: ["both", "single_wav", "multi_named_wavs"],
+                      default: "both"
+                    },
+                    sceneId: { type: "string" },
+                    strictVoiceConsistency: { type: "boolean", default: false },
+                    speakerList: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        properties: {
+                          id: { type: "string" },
+                          name: { type: "string" },
+                          voiceId: { type: "string" },
+                          style: { type: "string" },
+                          pitchRegister: { type: "string", enum: ["deep", "balanced", "bright"] },
+                          speed: { type: "number" }
+                        }
+                      }
+                    },
                     dialogueLines: {
                       type: "array",
                       items: {
                         type: "object",
                         properties: {
+                          type: { type: "string", enum: ["dialogue", "pause", "action"] },
+                          takeId: { type: "string" },
                           speakerKey: { type: "string" },
                           text: { type: "string" },
-                          emotion: { type: "string" }
+                          emotion: { type: "string" },
+                          direction: { type: "string" },
+                          pauseSeconds: { type: "number" },
+                          actionText: { type: "string" }
                         }
                       }
                     },
@@ -5085,9 +6857,66 @@ function buildOpenApiSpec(baseUrl) {
           },
           responses: {
             "200": {
-              description: "Synthesized audio clip with clipId, audioUrl, downloadUrl, wordSrtUrl, wordTimings (startMs/endMs), and waveformPeaks."
+              description: "Synthesized audio clip with clipId, audioUrl, downloadUrl, wordSrtUrl, wordTimings (startMs/endMs), named takes, dual masters, and timelineManifest."
             }
           }
+        }
+      },
+      "/api/screenplay/parse": {
+        post: {
+          operationId: "parseScreenplay",
+          summary: "Parse a structured or shorthand multi-speaker screenplay and return cast profiles, timeline rows, and Dialogue Pacing Analyzer metrics",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["formattedScript"],
+                  properties: {
+                    formattedScript: { type: "string" }
+                  }
+                }
+              }
+            }
+          },
+          responses: { "200": { description: "Parsed screenplay cast, takes, pauses, actions, warnings, errors, and pacingReport" } }
+        }
+      },
+      "/api/tts/takes/regenerate": {
+        post: {
+          operationId: "regenerateTake",
+          summary: "Nondestructively regenerate one named takeId in a multi-speaker scene and optionally rebuild masters",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["takeId"],
+                  properties: {
+                    sceneId: { type: "string" },
+                    clipId: { type: "string" },
+                    takeId: { type: "string" },
+                    text: { type: "string" },
+                    direction: { type: "string" },
+                    voiceId: { type: "string" },
+                    speed: { type: "number" },
+                    rebuildMaster: { type: "boolean", default: true }
+                  }
+                }
+              }
+            }
+          },
+          responses: { "200": { description: "Updated scene with versioned take and rebuilt Dialogue/Scene Masters" } }
+        }
+      },
+      "/api/scenes/{id}": {
+        get: {
+          operationId: "getScene",
+          summary: "Retrieve a saved multi-speaker scene, voice profiles, named takes, and timelineManifest",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Saved scene record" } }
         }
       },
       "/api/tts/segments/regenerate": {
@@ -5511,12 +7340,9 @@ function buildOpenApiSpec(baseUrl) {
 }
 
 // src/server/voiceAnalysis.ts
-import { execFile as execFile3 } from "node:child_process";
-import fs4 from "node:fs/promises";
+import fs5 from "node:fs/promises";
 import os3 from "node:os";
 import path4 from "node:path";
-import { promisify as promisify3 } from "node:util";
-var execFileAsync3 = promisify3(execFile3);
 function inferExtFromMime(mimeType = "") {
   const lower = mimeType.toLowerCase();
   if (lower.includes("webm")) return ".webm";
@@ -5535,17 +7361,16 @@ async function decodeAudioBufferToMono24kPcm(buffer, mimeType = "audio/wav") {
       return { pcm: mono, durationMs: parsed.durationMs, sampleRate: 24e3 };
     }
   }
-  const tmpDir = await fs4.mkdtemp(path4.join(os3.tmpdir(), "svara-clone-"));
+  const tmpDir = await fs5.mkdtemp(path4.join(os3.tmpdir(), "svara-clone-"));
   const inPath = path4.join(tmpDir, `sample${inferExtFromMime(mimeType)}`);
   const outPath = path4.join(tmpDir, "decoded.wav");
   try {
-    await fs4.writeFile(inPath, buffer);
-    await execFileAsync3(
-      "ffmpeg",
+    await fs5.writeFile(inPath, buffer);
+    await runFfmpegCommand(
       ["-y", "-i", inPath, "-ar", "24000", "-ac", "1", "-f", "wav", outPath],
-      { timeout: 25e3 }
+      25e3
     );
-    const wavBuf = await fs4.readFile(outPath);
+    const wavBuf = await fs5.readFile(outPath);
     const parsed = parseWavBuffer(wavBuf);
     return {
       pcm: parsed.pcm,
@@ -5553,7 +7378,7 @@ async function decodeAudioBufferToMono24kPcm(buffer, mimeType = "audio/wav") {
       sampleRate: 24e3
     };
   } finally {
-    await fs4.rm(tmpDir, { recursive: true, force: true }).catch(() => {
+    await fs5.rm(tmpDir, { recursive: true, force: true }).catch(() => {
     });
   }
 }
@@ -5733,7 +7558,7 @@ async function createClonedVoicePreset(params) {
   let aiStyleHint;
   let transcript = "";
   let source = "dsp";
-  if (params.optionalAiAnalyze && process.env.GEMINI_API_KEY?.trim()) {
+  if (params.optionalAiAnalyze && (process.env.GEMINI_API_KEY?.trim() || process.env.GEMINI_API_KEYS?.trim() || process.env.GEMINI_API_KEY_2?.trim() || process.env.API_KEY?.trim())) {
     try {
       const aiRes = await Promise.race([
         params.optionalAiAnalyze(params.buffer, mimeType),
@@ -5804,15 +7629,21 @@ async function startServer() {
   const sseSessions = /* @__PURE__ */ new Map();
   app.get("/api/health", (req, res) => {
     const base = resolvePublicBaseUrl(req);
+    const ffmpeg = checkFfmpegAvailable();
+    const geminiKeyCount = getGeminiApiKeys().length;
     res.json({
       ok: true,
       version: SVARA_MCP_VERSION,
       build: SVARA_MCP_BUILD,
-      mcpToolsCount: 28,
+      mcpToolsCount: 30,
       storageDir: getStoreDir(),
-      hasKey: Boolean(process.env.GEMINI_API_KEY),
+      ffmpegAvailable: ffmpeg.available,
+      ffmpegSource: ffmpeg.source,
+      hasKey: geminiKeyCount > 0,
+      geminiKeyCount,
       providers: {
-        gemini: Boolean(process.env.GEMINI_API_KEY),
+        gemini: geminiKeyCount > 0,
+        geminiKeyCount,
         openai: Boolean(process.env.OPENAI_API_KEY?.trim()),
         elevenlabs: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
         keyless: true
@@ -5850,10 +7681,13 @@ async function startServer() {
       return;
     }
     const isDownload = req.query.download === "1" || req.query.download === "true";
+    const requestedName = typeof req.query.filename === "string" && req.query.filename.trim() ? req.query.filename.trim() : found.record.fileName || "";
+    const safeName = requestedName.replace(/^.*[\\/]/, "").replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^\.+/, "");
+    const finalFilename = safeName || `svara-${id}.${found.ext}`;
     res.setHeader("Content-Type", found.mimeType || "audio/wav");
     res.setHeader(
       "Content-Disposition",
-      `${isDownload ? "attachment" : "inline"}; filename="svara-${id}.${found.ext}"`
+      `${isDownload ? "attachment" : "inline"}; filename="${finalFilename}"`
     );
     res.setHeader("Cache-Control", "public, max-age=3600");
     res.send(found.buffer);
@@ -5981,6 +7815,34 @@ async function startServer() {
       const mapped = mapApiError(error);
       res.status(mapped.status).json({ error: mapped.message, ...mapped });
     }
+  });
+  app.post("/api/screenplay/parse", mcpCorsMiddleware, (req, res) => {
+    const body = req.body || {};
+    if (!body.formattedScript || !body.formattedScript.trim()) {
+      res.status(400).json({ error: "formattedScript is required." });
+      return;
+    }
+    const parsed = parseScreenplayScript(body.formattedScript);
+    res.json(parsed);
+  });
+  app.post("/api/tts/takes/regenerate", mcpCorsMiddleware, async (req, res) => {
+    try {
+      const body = req.body || {};
+      const result = await regenerateTake(body);
+      res.json(result);
+    } catch (error) {
+      const mapped = mapApiError(error);
+      res.status(mapped.status).json({ error: mapped.message, ...mapped });
+    }
+  });
+  app.get("/api/scenes/:id", mcpCorsMiddleware, (req, res) => {
+    const id = String(req.params.id);
+    const scene = getSceneRecord(id);
+    if (!scene) {
+      res.status(404).json({ error: `Scene '${id}' not found.` });
+      return;
+    }
+    res.json({ scene });
   });
   app.post("/api/script/translate", async (req, res) => {
     try {
@@ -6292,7 +8154,7 @@ async function startServer() {
     app.use(express.static(distPath));
     app.get("/{*path}", (_req, res) => {
       const indexFile = path5.join(distPath, "index.html");
-      if (fs5.existsSync(indexFile)) {
+      if (fs6.existsSync(indexFile)) {
         res.sendFile(indexFile);
       } else {
         res.status(404).send("Production build not found. Run npm run build.");

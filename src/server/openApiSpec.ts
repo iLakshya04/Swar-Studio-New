@@ -88,14 +88,44 @@ export function buildOpenApiSpec(baseUrl: string) {
                       default: false,
                       description: 'When true, includes inline word-level .SRT in response.wordSrt.',
                     },
+                    formattedScript: {
+                      type: 'string',
+                      description: 'Full multi-speaker screenplay (SCENE/TAKE/PAUSE/ACTION or shorthand `takeId — speaker (voice) — direction`).',
+                    },
+                    outputMode: {
+                      type: 'string',
+                      enum: ['both', 'single_wav', 'multi_named_wavs'],
+                      default: 'both',
+                    },
+                    sceneId: { type: 'string' },
+                    strictVoiceConsistency: { type: 'boolean', default: false },
+                    speakerList: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          id: { type: 'string' },
+                          name: { type: 'string' },
+                          voiceId: { type: 'string' },
+                          style: { type: 'string' },
+                          pitchRegister: { type: 'string', enum: ['deep', 'balanced', 'bright'] },
+                          speed: { type: 'number' },
+                        },
+                      },
+                    },
                     dialogueLines: {
                       type: 'array',
                       items: {
                         type: 'object',
                         properties: {
+                          type: { type: 'string', enum: ['dialogue', 'pause', 'action'] },
+                          takeId: { type: 'string' },
                           speakerKey: { type: 'string' },
                           text: { type: 'string' },
                           emotion: { type: 'string' },
+                          direction: { type: 'string' },
+                          pauseSeconds: { type: 'number' },
+                          actionText: { type: 'string' },
                         },
                       },
                     },
@@ -107,9 +137,66 @@ export function buildOpenApiSpec(baseUrl: string) {
           },
           responses: {
             '200': {
-              description: 'Synthesized audio clip with clipId, audioUrl, downloadUrl, wordSrtUrl, wordTimings (startMs/endMs), and waveformPeaks.',
+              description: 'Synthesized audio clip with clipId, audioUrl, downloadUrl, wordSrtUrl, wordTimings (startMs/endMs), named takes, dual masters, and timelineManifest.',
             },
           },
+        },
+      },
+      '/api/screenplay/parse': {
+        post: {
+          operationId: 'parseScreenplay',
+          summary: 'Parse a structured or shorthand multi-speaker screenplay and return cast profiles, timeline rows, and Dialogue Pacing Analyzer metrics',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['formattedScript'],
+                  properties: {
+                    formattedScript: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+          responses: { '200': { description: 'Parsed screenplay cast, takes, pauses, actions, warnings, errors, and pacingReport' } },
+        },
+      },
+      '/api/tts/takes/regenerate': {
+        post: {
+          operationId: 'regenerateTake',
+          summary: 'Nondestructively regenerate one named takeId in a multi-speaker scene and optionally rebuild masters',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['takeId'],
+                  properties: {
+                    sceneId: { type: 'string' },
+                    clipId: { type: 'string' },
+                    takeId: { type: 'string' },
+                    text: { type: 'string' },
+                    direction: { type: 'string' },
+                    voiceId: { type: 'string' },
+                    speed: { type: 'number' },
+                    rebuildMaster: { type: 'boolean', default: true },
+                  },
+                },
+              },
+            },
+          },
+          responses: { '200': { description: 'Updated scene with versioned take and rebuilt Dialogue/Scene Masters' } },
+        },
+      },
+      '/api/scenes/{id}': {
+        get: {
+          operationId: 'getScene',
+          summary: 'Retrieve a saved multi-speaker scene, voice profiles, named takes, and timelineManifest',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { '200': { description: 'Saved scene record' } },
         },
       },
       '/api/tts/segments/regenerate': {
