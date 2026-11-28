@@ -3,6 +3,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { createMcpHandler } from 'agents/mcp/server';
 import { z } from 'zod';
 import * as catalog from '../src/data/voices';
+import { STUDIO_HTML } from './studioUi';
 import { buildStyleInstruction, selectTtsModel } from '../src/utils/speechLogic';
 
 interface Env { GEMINI_API_KEY?: string; AUDIO_KV: KVNamespace }
@@ -93,8 +94,33 @@ function server(env:Env, origin:string) {
 export default {
   async fetch(request,env,ctx) {
     const url=new URL(request.url);
+    if(url.pathname==='/' && request.method==='GET') {
+      return new Response(STUDIO_HTML,{headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
+    }
+    if(url.pathname==='/api/health' && request.method==='GET') {
+      return Response.json({ok:true,service:'Swara Studio',runtime:'Cloudflare Workers',hasKey:Boolean(env.GEMINI_API_KEY?.trim()),storage:Boolean(env.AUDIO_KV),mcpEndpoint:url.origin+'/mcp',voiceCount:catalog.VOICE_PRESETS.length},{headers:{'Cache-Control':'no-store'}});
+    }
+    if(url.pathname==='/api/voices' && request.method==='GET') {
+      return Response.json({count:catalog.VOICE_PRESETS.length,voices:catalog.VOICE_PRESETS.map(v=>({id:v.id,name:v.name,roleTitle:v.roleTitle,language:v.language,category:v.category,accent:v.accent,description:v.description}))},{headers:{'Cache-Control':'public, max-age=300'}});
+    }
+    if(url.pathname==='/api/tts/generate') {
+      if(request.method!=='POST') return new Response('Method not allowed',{status:405,headers:{'Allow':'POST'}});
+      try {
+        const input=speech.safeParse(await request.json());
+        if(!input.success) return Response.json({ok:false,error:'Invalid voiceover request. Check script length, voice and options.'},{status:400});
+        const audio=await synthesize(env,input.data);
+        if(audio.length>25*1024*1024) return Response.json({ok:false,error:'Generated audio exceeds storage size limit. Shorten the script.'},{status:413});
+        const id=crypto.randomUUID();
+        await env.AUDIO_KV.put(id,audio,{expirationTtl:86400});
+        const voicePreset=catalog.VOICE_PRESETS.find(v=>v.id===input.data.voice);
+        return Response.json({ok:true,clipId:id,audioUrl:url.origin+'/audio/'+id+'.wav',voiceName:voicePreset?.name||input.data.voice,format:'wav',expiresInSeconds:86400},{headers:{'Cache-Control':'no-store'}});
+      } catch(e) {
+        const message=e instanceof Error?e.message:'Voice generation failed.';
+        const status=message.includes('quota')?429:message.includes('API_KEY')||message.includes('credential')?503:502;
+        return Response.json({ok:false,error:message},{status,headers:{'Cache-Control':'no-store'}});
+      }
+    }
     if(url.pathname==='/mcp') return createMcpHandler(()=>server(env,url.origin))(request,env,ctx);
-    if(url.pathname==='/' && request.method==='GET') return Response.json({service:'Swara Studio',mcp:'/mcp'});
     const match=/^\/audio\/([a-f0-9-]{36})\.wav$/.exec(url.pathname);
     if(!match) return new Response('Not found',{status:404});
     const headers={'Access-Control-Allow-Origin':'*','Content-Type':'audio/wav','Content-Disposition':'inline; filename="swara-voiceover.wav"','Cache-Control':'no-store'};
