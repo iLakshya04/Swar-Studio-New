@@ -120,6 +120,7 @@ export default {
         return Response.json({ok:false,error:message},{status,headers:{'Cache-Control':'no-store'}});
       }
     }
+    if(url.pathname==='/mcp' && request.method==='GET' && request.headers.get('accept')?.includes('text/html') && !request.headers.get('accept')?.includes('text/event-stream')) return Response.redirect(url.origin+'/',302);
     if(url.pathname==='/mcp') return createMcpHandler(()=>server(env,url.origin))(request,env,ctx);
     const match=/^\/audio\/([a-f0-9-]{36})\.wav$/.exec(url.pathname);
     if(!match) return new Response('Not found',{status:404});
